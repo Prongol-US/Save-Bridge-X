@@ -78,6 +78,17 @@ class WebUiServerTests(unittest.TestCase):
                 urlrequest.urlopen(req)
             self.assertEqual(ctx.exception.code, 401)
 
+    def test_keys_packer_and_auto_push_auth_guards(self) -> None:
+        with self.assertRaises(urlerror.HTTPError) as ctx_get:
+            urlrequest.urlopen(f"{self.base_url}/api/keys/status")
+        self.assertEqual(ctx_get.exception.code, 401)
+
+        for route in ("/api/keys/import", "/api/keys/fetch", "/api/packer/unpack", "/api/packer/repack", "/api/storage/auto-push"):
+            req = urlrequest.Request(f"{self.base_url}{route}", method="POST", data=b"{}")
+            with self.assertRaises(urlerror.HTTPError) as ctx:
+                urlrequest.urlopen(req)
+            self.assertEqual(ctx.exception.code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

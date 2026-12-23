@@ -995,3 +995,195 @@ def build_store_zip(entries: list[tuple[str, bytes]]) -> bytes:
             zf.writestr(_sanitize_zip_entry_name(name), data)
     return buf.getvalue()
 
+
+def auto_push_save(
+    client: ConnectedStorageClient,
+    scid: str,
+    subpath: str,
+    payload: bytes,
+    *,
+    xuid: str | None = None,
+    if_match: str | None = None,
+    content_type: str = "application/octet-stream",
+    confirm_write: bool = False,
+    held_lock_etag: str | None = None,
+    already_locked: bool = False,
+    save_callback: Callable[[str, str, str, str, bytes, int | None], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Automated Connected Storage push pipeline with pre-backup and guaranteed lock cleanup."""
+    if not confirm_write:
+        raise WriteConfirmationError(
+            "Explicit write confirmation (confirm_write=True) is required before pushing to Xbox Cloud."
+        )
+    target_xuid = (xuid or client.session.xuid or "").strip()
+    clean_scid = scid.strip().lower()
+    clean_sub = subpath.strip().lstrip("/")
+    if not clean_sub or clean_sub.lower() == "lock":
+        raise XboxClientError("Specify a valid target subpath (cannot push directly to /lock).")
+    build_connected_storage_url(target_xuid, clean_scid, clean_sub)
+
+    payload_sha = hashlib.sha256(payload).hexdigest()
+    steps: list[dict[str, Any]] = []
+    pre_backup_id: str | None = None
+    pre_backup_sha: str | None = None
+    active_if_match = if_match.strip() if if_match and if_match.strip() else None
+    lock_acquired_here = False
+    lock_released = False
+    lock_etag = held_lock_etag
+    upload_status: int | None = None
+    upload_ok = False
+    result_etag: str | None = None
+
+    # 1. Pre-push snapshot
+    try:
+        pre = client.request_storage("GET", clean_scid, clean_sub, xuid=target_xuid)
+        if pre.ok and pre.body:
+            pre_backup_sha = pre.body_sha256
+            if save_callback is not None:
+                entry = save_callback(target_xuid, clean_scid, "PRE_AUTO_PUSH", clean_sub, pre.body, pre.status)
+                pre_backup_id = str(entry.get("id"))
+            if not active_if_match and pre.etag:
+                active_if_match = pre.etag
+            steps.append(
+                {
+                    "step": "pre_backup",
+                    "status": pre.status,
+                    "ok": True,
+                    "detail": f"Backed up existing cloud file ({len(pre.body)} bytes, SHA-256 {pre.body_sha256[:12]}...).",
+                }
+            )
+        else:
+            steps.append(
+                {
+                    "step": "pre_backup",
+                    "status": pre.status,
+                    "ok": pre.status == 404,
+                    "detail": "Target does not exist yet (new upload)." if pre.status == 404 else pre.diagnosis,
+                }
+            )
+    except XboxClientError as exc:
+        steps.append({"step": "pre_backup", "status": None, "ok": False, "detail": str(exc)})
+
+    # 2. Acquire lock -> 3. PUT -> 4. Always release lock in finally
+    try:
+        if already_locked:
+            steps.append(
+                {
+                    "step": "acquire_lock",
+                    "status": 200,
+                    "ok": True,
+                    "detail": "Reusing lock already held by this session.",
+                }
+            )
+        else:
+            lock_resp = client.request_storage("PUT", clean_scid, "lock", xuid=target_xuid, confirm_write=True)
+            if not lock_resp.ok:
+                steps.append(
+                    {
+                        "step": "acquire_lock",
+                        "status": lock_resp.status,
+                        "ok": False,
+                        "detail": f"Could not acquire /lock: {lock_resp.diagnosis}",
+                    }
+                )
+                return {
+                    "xuid": target_xuid,
+                    "scid": clean_scid,
+                    "subpath": clean_sub,
+                    "payloadBytes": len(payload),
+                    "payloadSha256": payload_sha,
+                    "preBackupId": pre_backup_id,
+                    "preBackupSha256": pre_backup_sha,
+                    "lockAcquired": False,
+                    "lockReleased": False,
+                    "etag": None,
+                    "uploadStatus": None,
+                    "ok": False,
+                    "summaryMessage": f"Aborted before upload because lock acquisition failed: {lock_resp.diagnosis}",
+                    "steps": steps,
+                }
+            lock_acquired_here = True
+            lock_etag = lock_resp.etag
+            steps.append(
+                {
+                    "step": "acquire_lock",
+                    "status": lock_resp.status,
+                    "ok": True,
+                    "detail": f"Lock acquired{f' (ETag {lock_resp.etag})' if lock_resp.etag else ''}.",
+                }
+            )
+
+        put_resp = client.request_storage(
+            "PUT",
+            clean_scid,
+            clean_sub,
+            xuid=target_xuid,
+            body=payload,
+            content_type=content_type or "application/octet-stream",
+            if_match=active_if_match,
+            confirm_write=True,
+        )
+        upload_status = put_resp.status
+        upload_ok = put_resp.ok
+        result_etag = put_resp.etag
+        steps.append(
+            {
+                "step": "upload_put",
+                "status": put_resp.status,
+                "ok": put_resp.ok,
+                "detail": (
+                    f"Uploaded {len(payload)} bytes to {clean_sub}."
+                    if put_resp.ok
+                    else put_resp.diagnosis
+                ),
+            }
+        )
+    finally:
+        if lock_acquired_here:
+            try:
+                rel = client.request_storage(
+                    "DELETE",
+                    clean_scid,
+                    "lock",
+                    xuid=target_xuid,
+                    if_match=lock_etag,
+                    confirm_write=True,
+                )
+                lock_released = rel.ok or rel.status == 404
+                steps.append(
+                    {
+                        "step": "release_lock",
+                        "status": rel.status,
+                        "ok": lock_released,
+                        "detail": (
+                            "Sync lock released cleanly."
+                            if lock_released
+                            else f"Warning: lock release returned HTTP {rel.status}."
+                        ),
+                    }
+                )
+            except XboxClientError as exc:
+                steps.append({"step": "release_lock", "status": None, "ok": False, "detail": str(exc)})
+
+    return {
+        "xuid": target_xuid,
+        "scid": clean_scid,
+        "subpath": clean_sub,
+        "payloadBytes": len(payload),
+        "payloadSha256": payload_sha,
+        "preBackupId": pre_backup_id,
+        "preBackupSha256": pre_backup_sha,
+        "lockAcquired": lock_acquired_here,
+        "lockReleased": lock_released,
+        "etag": result_etag,
+        "uploadStatus": upload_status,
+        "ok": upload_ok,
+        "summaryMessage": (
+            f"Pushed {len(payload):,} bytes to {clean_sub} (SHA-256 {payload_sha[:12]}...)."
+            if upload_ok
+            else f"Upload failed ({upload_status or 'error'})."
+        ),
+        "steps": steps,
+    }
+
+

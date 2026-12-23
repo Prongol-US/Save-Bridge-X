@@ -30,6 +30,14 @@ from urllib import parse as urlparse
 import uuid
 import webbrowser
 
+from .save_packer import (
+    SaveKeyRecord,
+    create_key_record,
+    empty_key_status,
+    fetch_key_from_github,
+    repack_save_blob,
+    unpack_save_blob,
+)
 from .windows_xbox_bridge import (
     detect_windows_xbox_environment,
     parse_xbl_authorization_header,
@@ -43,6 +51,7 @@ from .xbox_client import (
     XboxPoPSigner,
     XboxSession,
     auto_pull_saves,
+    auto_push_save,
     build_connected_storage_url,
     build_store_zip,
     diagnose_status,
@@ -68,6 +77,7 @@ class _DesktopSession:
     signer: XboxPoPSigner | None = None
     device_prompt: DeviceCodePrompt | None = None
     locks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    save_key: SaveKeyRecord | None = None
 
     @property
     def device_id(self) -> str:
@@ -471,6 +481,13 @@ def _make_handler(state: _AppState, static_dir: Path) -> type[BaseHTTPRequestHan
                 if not self._require_session():
                     return
                 self._send_json(200, detect_windows_xbox_environment().to_dict())
+                return
+
+            if path == "/api/keys/status":
+                sess = self._require_session()
+                if not sess:
+                    return
+                self._send_json(200, sess.save_key.public_status() if sess.save_key else empty_key_status())
                 return
 
             if path == "/api/titles":
@@ -955,10 +972,190 @@ def _make_handler(state: _AppState, static_dir: Path) -> type[BaseHTTPRequestHan
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            if path == "/api/keys/import":
+                try:
+                    label = str(body.get("label") or "custom-key")
+                    material = str(body.get("keyMaterial") or "")
+                    rec = create_key_record(label, material, source="manual", source_host=None)
+                    sess.save_key = rec
+                    self._send_json(200, rec.public_status())
+                except XboxClientError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/keys/fetch":
+                try:
+                    url = str(body.get("url") or "")
+                    label = str(body.get("label") or "").strip() or None
+                    rec = fetch_key_from_github(url, label=label)
+                    sess.save_key = rec
+                    self._send_json(200, rec.public_status())
+                except XboxClientError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/packer/unpack":
+                try:
+                    raw_bytes: bytes | None = None
+                    subpath = ""
+                    bid = str(body.get("backupId") or "").strip()
+                    b64 = str(body.get("dataBase64") or "").strip()
+                    if bid:
+                        found = state.vault.resolve_file(bid)
+                        if not found:
+                            self._send_json(404, {"error": "Backup snapshot not found."})
+                            return
+                        entry, file_path = found
+                        raw_bytes = file_path.read_bytes()
+                        subpath = "" if entry.get("subpath") == "(root)" else str(entry.get("subpath") or "")
+                    elif b64:
+                        raw_bytes = base64.b64decode(b64)
+                    if raw_bytes is None:
+                        self._send_json(400, {"error": "Provide either backupId or dataBase64 to unpack."})
+                        return
+                    if len(raw_bytes) > 24 * 1024 * 1024:
+                        self._send_json(400, {"error": "Input exceeds 24 MB unpack limit."})
+                        return
+                    dec_raw = str(body.get("decryptMode") or "none")
+                    dec_mode = dec_raw if dec_raw in ("aes-gcm", "aes-cbc") else "none"
+                    iv_hex = str(body.get("ivHex") or "").strip() or None
+                    out = unpack_save_blob(
+                        raw_bytes,
+                        decrypt_mode=dec_mode,
+                        iv_hex=iv_hex,
+                        key_record=sess.save_key,
+                    )
+                    out["subpath"] = subpath
+                    self._send_json(200, out)
+                except (XboxClientError, OSError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/packer/repack":
+                try:
+                    raw_bytes: bytes | None = None
+                    if isinstance(body.get("textPayload"), str):
+                        raw_bytes = str(body["textPayload"]).encode("utf-8")
+                    elif isinstance(body.get("dataBase64"), str):
+                        raw_bytes = base64.b64decode(str(body["dataBase64"]))
+                    if raw_bytes is None:
+                        self._send_json(400, {"error": "Provide textPayload or dataBase64 to repack."})
+                        return
+                    if len(raw_bytes) > 24 * 1024 * 1024:
+                        self._send_json(400, {"error": "Input exceeds 24 MB repack limit."})
+                        return
+                    enc_raw = str(body.get("encryptMode") or "none")
+                    enc_mode = enc_raw if enc_raw in ("aes-gcm", "aes-cbc") else "none"
+                    iv_hex = str(body.get("ivHex") or "").strip() or None
+                    out = repack_save_blob(
+                        raw_bytes,
+                        compress_gzip=bool(body.get("compressGzip")),
+                        encrypt_mode=enc_mode,
+                        iv_hex=iv_hex,
+                        key_record=sess.save_key,
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "dataBase64": out["dataBase64"],
+                            "sizeBytes": out["sizeBytes"],
+                            "sha256": out["sha256"],
+                            "ivHex": out["ivHex"],
+                            "authTagHex": out["authTagHex"],
+                            "notes": out["notes"],
+                        },
+                    )
+                except (XboxClientError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/storage/auto-push":
+                try:
+                    if body.get("confirmWrite") is not True:
+                        self._send_json(
+                            400,
+                            {"error": "Explicit confirmation (confirmWrite: true) is required before pushing."},
+                        )
+                        return
+                    xuid = str(body.get("xuid") or sess.xbox.xuid or "").strip()
+                    scid = str(body.get("scid") or "").strip().lower()
+                    subpath = str(body.get("subpath") or "").strip()
+                    pfn = str(body.get("pfn") or "").strip()
+                    contract = str(body.get("contractVersion") or "107").strip() or "107"
+                    if_match = str(body.get("ifMatch") or "").strip() or None
+                    content_type = str(body.get("contentType") or "application/octet-stream").strip()
+
+                    raw_bytes: bytes | None = None
+                    if isinstance(body.get("textPayload"), str):
+                        raw_bytes = str(body["textPayload"]).encode("utf-8")
+                    elif isinstance(body.get("dataBase64"), str):
+                        raw_bytes = base64.b64decode(str(body["dataBase64"]))
+                    if raw_bytes is None:
+                        self._send_json(400, {"error": "Provide textPayload or dataBase64 to push."})
+                        return
+                    if len(raw_bytes) > 16 * 1024 * 1024:
+                        self._send_json(400, {"error": "Payload exceeds 16 MB upload limit."})
+                        return
+
+                    enc_raw = str(body.get("encryptMode") or "none")
+                    enc_mode = enc_raw if enc_raw in ("aes-gcm", "aes-cbc") else "none"
+                    compress_gz = bool(body.get("compressGzip"))
+                    iv_hex = str(body.get("ivHex") or "").strip() or None
+                    pack_notes: list[str] = []
+                    final_payload = raw_bytes
+                    if compress_gz or enc_mode != "none":
+                        packed = repack_save_blob(
+                            raw_bytes,
+                            compress_gzip=compress_gz,
+                            encrypt_mode=enc_mode,
+                            iv_hex=iv_hex,
+                            key_record=sess.save_key,
+                        )
+                        final_payload = packed["payload"]
+                        pack_notes = packed["notes"]
+
+                    client = ConnectedStorageClient(
+                        sess.xbox,
+                        contract_version=contract,
+                        pfn=pfn or None,
+                        signer=sess.signer,
+                    )
+                    lock_key = f"{xuid}:{scid}"
+                    held = sess.locks.get(lock_key)
+                    report = auto_push_save(
+                        client,
+                        scid,
+                        subpath,
+                        final_payload,
+                        xuid=xuid,
+                        if_match=if_match,
+                        content_type=content_type,
+                        confirm_write=True,
+                        already_locked=bool(held),
+                        held_lock_etag=held.get("etag") if held else None,
+                        save_callback=state.vault.save,
+                    )
+                    if report.get("lockReleased"):
+                        sess.locks.pop(lock_key, None)
+                    self._send_json(
+                        200,
+                        {"report": report, "packNotes": pack_notes, "summary": sess.public_summary()},
+                    )
+                except (XboxClientError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             self._send_json(404, {"error": "API route not found."})
 
         def do_DELETE(self) -> None:  # noqa: N802
             path = urlparse.urlsplit(self.path).path
+            if path == "/api/keys":
+                sess = self._require_session()
+                if not sess:
+                    return
+                sess.save_key = None
+                self._send_json(200, empty_key_status())
+                return
             if path != "/api/storage/lock":
                 self._send_json(404, {"error": "API route not found."})
                 return

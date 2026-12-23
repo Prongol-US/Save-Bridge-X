@@ -419,4 +419,132 @@ export async function importXblHeader(params: {
   });
 }
 
+export type CipherMode = 'none' | 'aes-gcm' | 'aes-cbc';
+
+export interface SaveKeyStatus {
+  loaded: boolean;
+  label: string | null;
+  source: 'manual' | 'github' | null;
+  bits: number | null;
+  fingerprint: string | null;
+  loadedAt: string | null;
+  sourceHost: string | null;
+}
+
+export interface UnpackResult {
+  originalFormat: string;
+  detectedFormat: string;
+  wasDecompressed: boolean;
+  wasDecrypted: boolean;
+  sizeBytes: number;
+  sha256: string;
+  isEditableText: boolean;
+  textPreview: string;
+  dataBase64: string;
+  notes: string[];
+  subpath: string;
+}
+
+export interface RepackResult {
+  dataBase64: string;
+  sizeBytes: number;
+  sha256: string;
+  ivHex: string | null;
+  authTagHex: string | null;
+  notes: string[];
+}
+
+export interface AutoPushStep {
+  step: 'pre_backup' | 'acquire_lock' | 'upload_put' | 'release_lock';
+  status: number | null;
+  ok: boolean;
+  detail: string;
+}
+
+export interface AutoPushReport {
+  xuid: string;
+  scid: string;
+  subpath: string;
+  payloadBytes: number;
+  payloadSha256: string;
+  preBackupId: string | null;
+  preBackupSha256: string | null;
+  lockAcquired: boolean;
+  lockReleased: boolean;
+  etag: string | null;
+  uploadStatus: number | null;
+  ok: boolean;
+  summaryMessage: string;
+  steps: AutoPushStep[];
+}
+
+export async function fetchSaveKeyStatus(): Promise<SaveKeyStatus> {
+  return apiFetch('/api/keys/status');
+}
+
+export async function importSaveKey(params: { label: string; keyMaterial: string }): Promise<SaveKeyStatus> {
+  return apiFetch('/api/keys/import', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function fetchSaveKeyFromGitHub(params: { url: string; label?: string }): Promise<SaveKeyStatus> {
+  return apiFetch('/api/keys/fetch', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function clearSaveKey(): Promise<SaveKeyStatus> {
+  return apiFetch('/api/keys', { method: 'DELETE' });
+}
+
+export async function unpackSavePayload(params: {
+  backupId?: string;
+  dataBase64?: string;
+  decryptMode?: CipherMode;
+  ivHex?: string;
+}): Promise<UnpackResult> {
+  return apiFetch('/api/packer/unpack', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function repackSavePayload(params: {
+  textPayload?: string;
+  dataBase64?: string;
+  compressGzip?: boolean;
+  encryptMode?: CipherMode;
+  ivHex?: string;
+}): Promise<RepackResult> {
+  return apiFetch('/api/packer/repack', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function autoPushSave(params: {
+  xuid: string;
+  scid: string;
+  subpath: string;
+  pfn?: string;
+  contractVersion?: string;
+  ifMatch?: string;
+  contentType?: string;
+  textPayload?: string;
+  dataBase64?: string;
+  compressGzip?: boolean;
+  encryptMode?: CipherMode;
+  ivHex?: string;
+  confirmWrite: boolean;
+}): Promise<{ report: AutoPushReport; packNotes: string[]; summary: SessionSummary }> {
+  return apiFetch('/api/storage/auto-push', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+
 

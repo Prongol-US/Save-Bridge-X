@@ -399,3 +399,281 @@ export async function autoPullCloudSaves(
     backups,
   };
 }
+
+export interface AutoPushStep {
+  step: 'pre_backup' | 'acquire_lock' | 'upload_put' | 'release_lock';
+  status: number | null;
+  ok: boolean;
+  detail: string;
+}
+
+export interface AutoPushReport {
+  xuid: string;
+  scid: string;
+  subpath: string;
+  payloadBytes: number;
+  payloadSha256: string;
+  preBackupId: string | null;
+  preBackupSha256: string | null;
+  lockAcquired: boolean;
+  lockReleased: boolean;
+  etag: string | null;
+  uploadStatus: number | null;
+  ok: boolean;
+  summaryMessage: string;
+  steps: AutoPushStep[];
+}
+
+async function signedRequestRaw(
+  session: ServerSession,
+  method: 'GET' | 'PUT' | 'DELETE',
+  xuid: string,
+  scid: string,
+  subpath: string,
+  contractVersion: string,
+  pfn: string,
+  options: { ifMatch?: string; contentType?: string; body?: Buffer } = {}
+): Promise<{ status: number; ok: boolean; etag: string | null; body: Buffer }> {
+  const { fullUrl, pathAndQuery } = buildConnectedStoragePath(xuid, scid, subpath);
+  assertAllowedXboxUrl(fullUrl.toString());
+  const body = options.body ?? Buffer.alloc(0);
+  const authHeader = `XBL3.0 x=${session.uhs};${session.xstsToken}`;
+  const sig = signXboxRequest(session.keyPair, method, pathAndQuery, authHeader, body);
+
+  const headers: Record<string, string> = {
+    Authorization: authHeader,
+    'x-xbl-contract-version': contractVersion,
+    Signature: sig.headerValue,
+    Accept: 'application/json, application/octet-stream, */*',
+  };
+  if (pfn) headers['x-xbl-pfn'] = pfn;
+  if (options.ifMatch) headers['If-Match'] = options.ifMatch;
+  if (method === 'PUT' && options.contentType) headers['Content-Type'] = options.contentType;
+
+  const resp = await fetch(fullUrl, {
+    method,
+    headers,
+    body: method === 'PUT' ? new Uint8Array(body) : undefined,
+  });
+  const respBody = Buffer.from(await resp.arrayBuffer());
+  return {
+    status: resp.status,
+    ok: resp.ok,
+    etag: resp.headers.get('etag'),
+    body: respBody,
+  };
+}
+
+/**
+ * Automated Connected Storage push pipeline with safety rails:
+ * 1) GET current cloud object -> save PRE_AUTO_PUSH SHA-256 backup
+ * 2) PUT .../lock             -> acquire sync lock (unless skipped/already held)
+ * 3) PUT .../scids/{scid}/{subpath} -> upload repacked payload
+ * 4) DELETE .../lock          -> ALWAYS release in finally if acquired here
+ */
+export async function autoPushCloudSave(
+  session: ServerSession,
+  params: {
+    xuid: string;
+    scid: string;
+    subpath: string;
+    payload: Buffer;
+    pfn?: string;
+    contractVersion?: string;
+    ifMatch?: string;
+    contentType?: string;
+    confirmWrite: boolean;
+  }
+): Promise<AutoPushReport> {
+  if (!params.confirmWrite) {
+    throw new Error('Explicit write confirmation (confirmWrite: true) is required before pushing to Xbox Cloud.');
+  }
+  if (!session.xstsToken || !session.uhs) {
+    throw new Error('Sign in and acquire an XSTS token first before pushing cloud saves.');
+  }
+
+  const xuid = params.xuid.trim() || session.xuid || '';
+  const scid = params.scid.trim().toLowerCase();
+  const subpath = params.subpath.trim().replace(/^\/+/, '');
+  if (!subpath || subpath.toLowerCase() === 'lock') {
+    throw new Error('Specify a valid target container/atom subpath (cannot push directly to /lock).');
+  }
+  const pfn = (params.pfn ?? '').trim();
+  const contractVersion = /^\d{1,5}$/.test((params.contractVersion ?? '').trim())
+    ? (params.contractVersion ?? '').trim()
+    : '107';
+  const contentType = (params.contentType ?? '').trim() || 'application/octet-stream';
+  const payload = params.payload;
+  const payloadSha256 = sha256Hex(payload);
+
+  // Validate target URL upfront
+  buildConnectedStoragePath(xuid, scid, subpath);
+
+  const steps: AutoPushStep[] = [];
+  let preBackupId: string | null = null;
+  let preBackupSha256: string | null = null;
+  let activeIfMatch = params.ifMatch?.trim() || undefined;
+  let lockAcquiredHere = false;
+  let lockReleased = false;
+  let uploadStatus: number | null = null;
+  let uploadOk = false;
+  let resultEtag: string | null = null;
+  const lockKey = `${xuid}:${scid}`;
+
+  // Step 1: Pre-push snapshot
+  try {
+    const pre = await signedRequestRaw(session, 'GET', xuid, scid, subpath, contractVersion, pfn);
+    if (pre.ok && pre.body.length > 0) {
+      const snap = saveBackupSnapshot(xuid, scid, 'PRE_AUTO_PUSH', subpath, pre.body, pre.status);
+      preBackupId = snap.id;
+      preBackupSha256 = snap.sha256;
+      if (!activeIfMatch && pre.etag) {
+        activeIfMatch = pre.etag;
+      }
+      steps.push({
+        step: 'pre_backup',
+        status: pre.status,
+        ok: true,
+        detail: `Backed up existing cloud file (${pre.body.length} bytes, SHA-256 ${snap.sha256.slice(0, 12)}...).`,
+      });
+    } else {
+      steps.push({
+        step: 'pre_backup',
+        status: pre.status,
+        ok: pre.status === 404,
+        detail: pre.status === 404 ? 'Target does not exist yet (new upload).' : shortDiagnosis(pre.status),
+      });
+    }
+  } catch (err) {
+    steps.push({
+      step: 'pre_backup',
+      status: null,
+      ok: false,
+      detail: err instanceof Error ? err.message : 'Pre-push snapshot failed.',
+    });
+  }
+
+  // Step 2: Lock -> Upload -> Guaranteed Unlock
+  let lockEtag: string | undefined;
+  try {
+    const alreadyHeld = session.locks.get(lockKey);
+    if (alreadyHeld) {
+      lockEtag = alreadyHeld.etag ?? undefined;
+      steps.push({
+        step: 'acquire_lock',
+        status: alreadyHeld.lastStatus,
+        ok: true,
+        detail: 'Reusing lock already held by this session.',
+      });
+    } else {
+      const lockResp = await signedRequestRaw(session, 'PUT', xuid, scid, 'lock', contractVersion, pfn, {
+        contentType: 'application/json',
+        body: Buffer.alloc(0),
+      });
+      if (lockResp.ok) {
+        lockAcquiredHere = true;
+        lockEtag = lockResp.etag ?? undefined;
+        session.locks.set(lockKey, {
+          xuid,
+          scid,
+          contractVersion,
+          pfn,
+          etag: lockResp.etag,
+          acquiredAt: new Date().toISOString(),
+          lastStatus: lockResp.status,
+        });
+        steps.push({
+          step: 'acquire_lock',
+          status: lockResp.status,
+          ok: true,
+          detail: `Lock acquired${lockResp.etag ? ` (ETag ${lockResp.etag})` : ''}.`,
+        });
+      } else {
+        steps.push({
+          step: 'acquire_lock',
+          status: lockResp.status,
+          ok: false,
+          detail: `Could not acquire /lock: ${shortDiagnosis(lockResp.status)}`,
+        });
+        return {
+          xuid,
+          scid,
+          subpath,
+          payloadBytes: payload.length,
+          payloadSha256,
+          preBackupId,
+          preBackupSha256,
+          lockAcquired: false,
+          lockReleased: false,
+          etag: null,
+          uploadStatus: null,
+          ok: false,
+          summaryMessage: `Aborted before upload because lock acquisition failed: ${shortDiagnosis(lockResp.status)}`,
+          steps,
+        };
+      }
+    }
+
+    // Step 3: Upload PUT
+    const putResp = await signedRequestRaw(session, 'PUT', xuid, scid, subpath, contractVersion, pfn, {
+      ifMatch: activeIfMatch,
+      contentType,
+      body: payload,
+    });
+    uploadStatus = putResp.status;
+    uploadOk = putResp.ok;
+    resultEtag = putResp.etag;
+    steps.push({
+      step: 'upload_put',
+      status: putResp.status,
+      ok: putResp.ok,
+      detail: putResp.ok
+        ? `Uploaded ${payload.length} bytes to ${subpath}${putResp.etag ? ` (ETag ${putResp.etag})` : ''}.`
+        : shortDiagnosis(putResp.status),
+    });
+  } finally {
+    // Step 4: Always release lock if we acquired it
+    if (lockAcquiredHere) {
+      try {
+        const relResp = await signedRequestRaw(session, 'DELETE', xuid, scid, 'lock', contractVersion, pfn, {
+          ifMatch: lockEtag,
+        });
+        lockReleased = relResp.ok || relResp.status === 404;
+        if (lockReleased) session.locks.delete(lockKey);
+        steps.push({
+          step: 'release_lock',
+          status: relResp.status,
+          ok: lockReleased,
+          detail: lockReleased ? 'Sync lock released cleanly.' : `Warning: lock release returned HTTP ${relResp.status}.`,
+        });
+      } catch (err) {
+        steps.push({
+          step: 'release_lock',
+          status: null,
+          ok: false,
+          detail: err instanceof Error ? err.message : 'Lock release failed.',
+        });
+      }
+    }
+  }
+
+  return {
+    xuid,
+    scid,
+    subpath,
+    payloadBytes: payload.length,
+    payloadSha256,
+    preBackupId,
+    preBackupSha256,
+    lockAcquired: lockAcquiredHere,
+    lockReleased,
+    etag: resultEtag,
+    uploadStatus,
+    ok: uploadOk,
+    summaryMessage: uploadOk
+      ? `Pushed ${payload.length.toLocaleString()} bytes to ${subpath} (SHA-256 ${payloadSha256.slice(0, 12)}...).`
+      : `Upload failed (${uploadStatus ?? 'error'}): ${uploadStatus ? shortDiagnosis(uploadStatus) : 'See steps.'}`,
+    steps,
+  };
+}
+

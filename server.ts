@@ -22,7 +22,17 @@ import {
   listBackups,
   resolveBackupFile,
 } from './server/connectedStorage.ts';
-import { autoPullCloudSaves } from './server/autoPull.ts';
+import { autoPullCloudSaves, autoPushCloudSave } from './server/autoPull.ts';
+import {
+  CipherMode,
+  clearSaveKey,
+  fetchSaveKeyFromGitHub,
+  getSaveKeyRecord,
+  getSaveKeyStatus,
+  importSaveKey,
+  repackSaveBlob,
+  unpackSaveBlob,
+} from './server/savePacker.ts';
 import { buildStoreZip } from './server/zipBuilder.ts';
 import { signXboxRequest } from './server/xboxCrypto.ts';
 
@@ -72,6 +82,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/auth/logout', requireSession, (req: Request, res: Response) => {
+    clearSaveKey(req.xboxSession!.id);
     destroySession(req.xboxSession!.id);
     res.json({ ok: true });
   });
@@ -468,6 +479,178 @@ async function startServer(): Promise<void> {
       res.send(zipBuf);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to build ZIP bundle.' });
+    }
+  });
+
+  app.get('/api/keys/status', requireSession, (req: Request, res: Response) => {
+    res.json(getSaveKeyStatus(req.xboxSession!.id));
+  });
+
+  app.post('/api/keys/import', requireSession, (req: Request, res: Response) => {
+    try {
+      const label = typeof req.body?.label === 'string' ? req.body.label : 'custom-key';
+      const keyMaterial = typeof req.body?.keyMaterial === 'string' ? req.body.keyMaterial : '';
+      const status = importSaveKey(req.xboxSession!.id, label, keyMaterial, 'manual', null);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid save key format.' });
+    }
+  });
+
+  app.post('/api/keys/fetch', requireSession, async (req: Request, res: Response) => {
+    try {
+      const url = typeof req.body?.url === 'string' ? req.body.url : '';
+      const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
+      const status = await fetchSaveKeyFromGitHub(req.xboxSession!.id, url, label);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to fetch save key from GitHub.' });
+    }
+  });
+
+  app.delete('/api/keys', requireSession, (req: Request, res: Response) => {
+    res.json(clearSaveKey(req.xboxSession!.id));
+  });
+
+  app.post('/api/packer/unpack', requireSession, (req: Request, res: Response) => {
+    try {
+      let inputBuf: Buffer | null = null;
+      let subpath = '';
+      if (typeof req.body?.backupId === 'string' && req.body.backupId.trim()) {
+        const resolved = resolveBackupFile(req.body.backupId.trim());
+        if (!resolved) {
+          res.status(404).json({ error: 'Backup snapshot not found.' });
+          return;
+        }
+        inputBuf = fs.readFileSync(resolved.filePath);
+        subpath = resolved.entry.subpath === '(root)' ? '' : resolved.entry.subpath;
+      } else if (typeof req.body?.dataBase64 === 'string' && req.body.dataBase64.trim()) {
+        inputBuf = Buffer.from(req.body.dataBase64, 'base64');
+      }
+      if (!inputBuf) {
+        res.status(400).json({ error: 'Provide either backupId or dataBase64 to unpack.' });
+        return;
+      }
+      if (inputBuf.length > 24 * 1024 * 1024) {
+        res.status(400).json({ error: 'Input exceeds 24 MB unpack limit.' });
+        return;
+      }
+      const modeRaw = req.body?.decryptMode;
+      const decryptMode: CipherMode = modeRaw === 'aes-gcm' || modeRaw === 'aes-cbc' ? modeRaw : 'none';
+      const ivHex = typeof req.body?.ivHex === 'string' ? req.body.ivHex : undefined;
+      const out = unpackSaveBlob(inputBuf, {
+        decryptMode,
+        ivHex,
+        keyRecord: getSaveKeyRecord(req.xboxSession!.id),
+      });
+      res.json({ ...out, subpath });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unpack failed.' });
+    }
+  });
+
+  app.post('/api/packer/repack', requireSession, (req: Request, res: Response) => {
+    try {
+      let inputBuf: Buffer | null = null;
+      if (typeof req.body?.textPayload === 'string') {
+        inputBuf = Buffer.from(req.body.textPayload, 'utf8');
+      } else if (typeof req.body?.dataBase64 === 'string') {
+        inputBuf = Buffer.from(req.body.dataBase64, 'base64');
+      }
+      if (!inputBuf) {
+        res.status(400).json({ error: 'Provide textPayload or dataBase64 to repack.' });
+        return;
+      }
+      if (inputBuf.length > 24 * 1024 * 1024) {
+        res.status(400).json({ error: 'Input exceeds 24 MB repack limit.' });
+        return;
+      }
+      const modeRaw = req.body?.encryptMode;
+      const encryptMode: CipherMode = modeRaw === 'aes-gcm' || modeRaw === 'aes-cbc' ? modeRaw : 'none';
+      const ivHex = typeof req.body?.ivHex === 'string' ? req.body.ivHex : undefined;
+      const out = repackSaveBlob(inputBuf, {
+        compressGzip: Boolean(req.body?.compressGzip),
+        encryptMode,
+        ivHex,
+        keyRecord: getSaveKeyRecord(req.xboxSession!.id),
+      });
+      res.json({
+        dataBase64: out.payload.toString('base64'),
+        sizeBytes: out.sizeBytes,
+        sha256: out.sha256,
+        ivHex: out.ivHex,
+        authTagHex: out.authTagHex,
+        notes: out.notes,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Repack failed.' });
+    }
+  });
+
+  app.post('/api/storage/auto-push', requireSession, async (req: Request, res: Response) => {
+    try {
+      if (req.body?.confirmWrite !== true) {
+        res.status(400).json({ error: 'Explicit confirmation (confirmWrite: true) is required before pushing.' });
+        return;
+      }
+      const xuid = typeof req.body?.xuid === 'string' ? req.body.xuid.trim() : '';
+      const scid = typeof req.body?.scid === 'string' ? req.body.scid.trim() : '';
+      const subpath = typeof req.body?.subpath === 'string' ? req.body.subpath.trim() : '';
+      const pfn = typeof req.body?.pfn === 'string' ? req.body.pfn.trim() : '';
+      const contractVersion =
+        typeof req.body?.contractVersion === 'string' ? req.body.contractVersion.trim() : '107';
+      const ifMatch = typeof req.body?.ifMatch === 'string' ? req.body.ifMatch.trim() : undefined;
+      const contentType =
+        typeof req.body?.contentType === 'string' ? req.body.contentType.trim() : 'application/octet-stream';
+
+      let rawBuf: Buffer;
+      if (typeof req.body?.textPayload === 'string') {
+        rawBuf = Buffer.from(req.body.textPayload, 'utf8');
+      } else if (typeof req.body?.dataBase64 === 'string') {
+        rawBuf = Buffer.from(req.body.dataBase64, 'base64');
+      } else {
+        res.status(400).json({ error: 'Provide textPayload or dataBase64 to push.' });
+        return;
+      }
+      if (rawBuf.length > 16 * 1024 * 1024) {
+        res.status(400).json({ error: 'Payload exceeds 16 MB upload limit.' });
+        return;
+      }
+
+      // Optionally repack (gzip / encrypt) right before pushing
+      const encRaw = req.body?.encryptMode;
+      const encryptMode: CipherMode = encRaw === 'aes-gcm' || encRaw === 'aes-cbc' ? encRaw : 'none';
+      const compressGzip = Boolean(req.body?.compressGzip);
+      const ivHex = typeof req.body?.ivHex === 'string' ? req.body.ivHex : undefined;
+
+      const packed =
+        compressGzip || encryptMode !== 'none'
+          ? repackSaveBlob(rawBuf, {
+              compressGzip,
+              encryptMode,
+              ivHex,
+              keyRecord: getSaveKeyRecord(req.xboxSession!.id),
+            })
+          : { payload: rawBuf, notes: [] as string[] };
+
+      const report = await autoPushCloudSave(req.xboxSession!, {
+        xuid,
+        scid,
+        subpath,
+        payload: packed.payload,
+        pfn,
+        contractVersion,
+        ifMatch,
+        contentType,
+        confirmWrite: true,
+      });
+      res.json({
+        report,
+        packNotes: packed.notes,
+        summary: toPublicSummary(req.xboxSession!),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Auto-push failed.' });
     }
   });
 

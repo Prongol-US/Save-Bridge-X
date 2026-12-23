@@ -28,7 +28,7 @@ const LOGO_URL = '/assets/aistudio/hgodsx1x0aahxt2-1777025243350_a92969d9.webp';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: typeof Cloud }> = [
   { id: 'storage', label: 'Connected Storage', icon: Cloud },
-  { id: 'autopull', label: 'Auto-Pull Saves', icon: DownloadCloud },
+  { id: 'autopull', label: 'Auto-Sync Saves', icon: DownloadCloud },
   { id: 'auth', label: 'Session & Auth', icon: KeyRound },
   { id: 'titles', label: 'Title Discovery', icon: Search },
   { id: 'wgs', label: 'Backup & WGS', icon: HardDrive },
