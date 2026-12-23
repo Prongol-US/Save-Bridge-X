@@ -34,6 +34,13 @@ save-bridge-x/
 
 ## Setup
 
+### Quick Launch on Windows
+Double-click **`start.bat`** inside `save-bridge-x/`. On first run it creates `.venv`, installs the package locally (falling back straight to `src/` if offline since local features need zero third-party packages), and opens the desktop app window with no console window behind it.
+
+*(If you want ECDSA P-256 Proof-of-Possession signing for live Xbox Live requests, run `pip install -e ".[xbox]"` once inside `.venv`.)*
+
+### Manual Setup
+
 ```bash
 python -m venv .venv
 # Windows: .venv\Scripts\activate
