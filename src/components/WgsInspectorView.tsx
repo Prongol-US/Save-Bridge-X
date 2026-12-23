@@ -54,11 +54,11 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+        <h1 className="text-2xl font-semibold tracking-tight text-[#f4fced]">
           Backup Vault & WGS Inspector
         </h1>
-        <p className="mt-1 text-sm text-slate-600 max-w-3xl">
-          Inspect local <span className="font-mono text-slate-800">containers.index</span> files,
+        <p className="mt-1 text-sm text-[#9eb58c] max-w-3xl">
+          Inspect local <span className="font-mono text-[#c9f77e]">containers.index</span> files,
           container manifests, or raw save blobs right in your browser (never uploaded), and download
           server-side SHA-256 backup snapshots created before cloud writes.
         </p>
@@ -77,8 +77,8 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
           const f = e.dataTransfer.files?.[0];
           if (f) void processFile(f);
         }}
-        className={`border border-dashed rounded-lg p-8 text-center transition-colors ${
-          dragging ? 'border-emerald-600 bg-emerald-50/50' : 'border-slate-300 bg-white'
+        className={`xbox-glass border border-dashed rounded-xl p-8 text-center transition-colors ${
+          dragging ? '!border-[#b8f742] bg-lime-950/35' : '!border-lime-400/28'
         }`}
       >
         <input
@@ -90,40 +90,40 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
             if (f) void processFile(f);
           }}
         />
-        <FileUp className="w-6 h-6 text-slate-500 mx-auto" />
-        <p className="mt-2 text-sm font-medium text-slate-900">
-          Drop a <span className="font-mono">containers.index</span> or save blob file to inspect
+        <FileUp className="w-6 h-6 text-[#b6f746] mx-auto" />
+        <p className="mt-2 text-sm font-medium text-[#f1fae7]">
+          Drop a <span className="font-mono text-[#c9f77e]">containers.index</span> or save blob file to inspect
         </p>
-        <p className="mt-1 text-xs text-slate-500">
+        <p className="mt-1 text-xs text-[#9eb58c]">
           Parsed locally with Web Crypto SHA-256, UTF-16LE string decoding, Windows FILETIME, and little-endian GUID checks.
         </p>
         <button
           type="button"
           onClick={() => fileRef.current?.click()}
           disabled={inspecting}
-          className="mt-4 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+          className="xbox-btn-primary mt-4 px-4 py-2 text-xs font-semibold rounded-md whitespace-nowrap"
         >
           {inspecting ? 'Analyzing...' : 'Choose File'}
         </button>
       </section>
 
       {errorMsg && (
-        <div className="p-3 rounded-md border border-red-200 bg-red-50 text-xs text-red-900">
+        <div className="p-3 rounded-md border border-red-400/35 bg-red-950/50 text-xs text-red-200">
           {errorMsg}
         </div>
       )}
 
       {parsed && (
-        <section className="border border-slate-200 bg-white rounded-lg p-5 space-y-5">
-          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+        <section className="xbox-glass rounded-xl p-5 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-lime-400/12 pb-4">
             <div className="space-y-1 min-w-0">
-              <h2 className="text-sm font-semibold text-slate-900 font-mono truncate">
+              <h2 className="text-sm font-semibold text-[#f1fae7] font-mono truncate">
                 {parsed.fileName}
               </h2>
-              <p className="text-xs text-slate-600 font-mono tabular-nums break-all">
+              <p className="text-xs text-[#9cb48a] font-mono tabular-nums break-all">
                 {parsed.totalBytes.toLocaleString()} bytes · SHA-256: {parsed.sha256}
               </p>
-              <p className={`text-xs ${parsed.parsedOk ? 'text-emerald-700' : 'text-amber-700'}`}>
+              <p className={`text-xs ${parsed.parsedOk ? 'text-[#b6f746]' : 'text-amber-300'}`}>
                 {parsed.parsedOk
                   ? 'Strict check passed: 0 trailing bytes left after parsing index entries.'
                   : parsed.error || 'File is not a standard v0x0E containers.index — inspect hex view below.'}
@@ -132,7 +132,7 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
             <button
               type="button"
               onClick={handleExportJson}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 border border-slate-200 rounded-md hover:bg-slate-200 whitespace-nowrap shrink-0"
+              className="xbox-btn-glass inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
               Export JSON
@@ -142,30 +142,30 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
           {parsed.header && (
             <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
               <div>
-                <dt className="text-slate-500">Index Version</dt>
-                <dd className="font-mono tabular-nums text-slate-900 mt-0.5">
+                <dt className="text-[#88a373]">Index Version</dt>
+                <dd className="font-mono tabular-nums text-[#edf5e6] mt-0.5">
                   {parsed.header.version} (0x{parsed.header.version.toString(16).toUpperCase()})
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-500">Containers</dt>
-                <dd className="font-mono tabular-nums text-slate-900 mt-0.5">{parsed.header.containerCount}</dd>
+                <dt className="text-[#88a373]">Containers</dt>
+                <dd className="font-mono tabular-nums text-[#edf5e6] mt-0.5">{parsed.header.containerCount}</dd>
               </div>
               <div>
-                <dt className="text-slate-500">AUM ID</dt>
-                <dd className="font-mono text-slate-900 mt-0.5 truncate">{parsed.header.aumId || '—'}</dd>
+                <dt className="text-[#88a373]">AUM ID</dt>
+                <dd className="font-mono text-[#edf5e6] mt-0.5 truncate">{parsed.header.aumId || '—'}</dd>
               </div>
               <div>
-                <dt className="text-slate-500">Header Timestamp</dt>
-                <dd className="font-mono tabular-nums text-slate-900 mt-0.5">{parsed.header.timestampIso || '—'}</dd>
+                <dt className="text-[#88a373]">Header Timestamp</dt>
+                <dd className="font-mono tabular-nums text-[#edf5e6] mt-0.5">{parsed.header.timestampIso || '—'}</dd>
               </div>
             </dl>
           )}
 
           {parsed.entries.length > 0 && (
-            <div className="overflow-x-auto border border-slate-200 rounded-md">
+            <div className="overflow-x-auto border border-lime-400/15 rounded-md">
               <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <thead className="bg-[#060a04]/70 border-b border-lime-400/12 text-[#9eb58c]">
                   <tr>
                     <th className="py-2 px-3 font-medium">Name</th>
                     <th className="py-2 px-3 font-medium">Blob #</th>
@@ -174,14 +174,14 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
                     <th className="py-2 px-3 font-medium text-right">Size (Bytes)</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-lime-400/10">
                   {parsed.entries.map((entry, idx) => (
                     <tr key={`${entry.folderGuid}-${idx}`}>
-                      <td className="py-2 px-3 font-mono text-slate-900">{entry.name || entry.altName || '—'}</td>
-                      <td className="py-2 px-3 font-mono tabular-nums text-slate-700">container.{entry.blobNumber}</td>
-                      <td className="py-2 px-3 font-mono text-slate-700">{entry.folderGuid}</td>
-                      <td className="py-2 px-3 font-mono tabular-nums text-slate-600">{entry.modifiedIso || '—'}</td>
-                      <td className="py-2 px-3 font-mono tabular-nums text-right text-slate-900">
+                      <td className="py-2 px-3 font-mono text-[#f1fae7]">{entry.name || entry.altName || '—'}</td>
+                      <td className="py-2 px-3 font-mono tabular-nums text-[#cbe0ba]">container.{entry.blobNumber}</td>
+                      <td className="py-2 px-3 font-mono text-[#cbe0ba]">{entry.folderGuid}</td>
+                      <td className="py-2 px-3 font-mono tabular-nums text-[#9eb58c]">{entry.modifiedIso || '—'}</td>
+                      <td className="py-2 px-3 font-mono tabular-nums text-right text-[#edf5e6]">
                         {BigInt(entry.sizeBytes).toLocaleString()}
                       </td>
                     </tr>
@@ -192,8 +192,8 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
           )}
 
           <div>
-            <h3 className="text-xs font-semibold text-slate-900 mb-2">Hex Preview (First 1024 Bytes)</h3>
-            <pre className="text-xs font-mono bg-slate-950 text-slate-100 p-4 rounded-md overflow-x-auto leading-relaxed">
+            <h3 className="text-xs font-semibold text-[#f1fae7] mb-2">Hex Preview (First 1024 Bytes)</h3>
+            <pre className="text-xs font-mono bg-[#030502] border border-lime-400/15 text-[#dcf3bd] p-4 rounded-md overflow-x-auto leading-relaxed">
               {parsed.hexPreview}
             </pre>
           </div>
@@ -201,11 +201,11 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
       )}
 
       {/* Server-side pre-mutation Backup Vault */}
-      <section className="border border-slate-200 bg-white rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-4">
+      <section className="xbox-glass rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-lime-400/12 flex items-center justify-between gap-4">
           <div>
-            <h2 className="text-sm font-semibold text-slate-900">Pre-Mutation Cloud Backup Vault</h2>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <h2 className="text-sm font-semibold text-[#f1fae7]">Pre-Mutation Cloud Backup Vault</h2>
+            <p className="text-xs text-[#8eaa78] mt-0.5">
               Automatic SHA-256 snapshots created on every GET download and before PUT/DELETE requests.
             </p>
           </div>
@@ -213,7 +213,7 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
             type="button"
             onClick={onRefreshBackups}
             disabled={!summary?.sessionActive}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 border border-slate-200 rounded-md hover:bg-slate-200 whitespace-nowrap shrink-0"
+            className="xbox-btn-glass inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Refresh
@@ -222,7 +222,7 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+            <thead className="bg-[#060a04]/70 border-b border-lime-400/12 text-[#9eb58c]">
               <tr>
                 <th className="py-2.5 px-4 font-medium">Created (UTC)</th>
                 <th className="py-2.5 px-4 font-medium">Trigger</th>
@@ -232,34 +232,34 @@ export function WgsInspectorView({ summary, backups, onRefreshBackups }: WgsInsp
                 <th className="py-2.5 px-4 font-medium text-right">Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-lime-400/10">
               {backups.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-10 px-4 text-center text-sm text-slate-500">
+                  <td colSpan={6} className="py-10 px-4 text-center text-sm text-[#8eaa78]">
                     No cloud snapshots recorded yet. Run a GET/PUT/DELETE request in Connected Storage REST to generate verified backups.
                   </td>
                 </tr>
               ) : (
                 backups.map((b) => (
-                  <tr key={b.id} className="hover:bg-slate-50">
-                    <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                  <tr key={b.id} className="hover:bg-lime-400/6">
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-[#cbe0ba] whitespace-nowrap">
                       {b.createdAt.replace('T', ' ').slice(0, 19)}
                     </td>
-                    <td className="py-2.5 px-4 font-mono text-slate-900 whitespace-nowrap">{b.method}</td>
-                    <td className="py-2.5 px-4 font-mono text-slate-700 max-w-64 truncate">
+                    <td className="py-2.5 px-4 font-mono text-[#f1fae7] whitespace-nowrap">{b.method}</td>
+                    <td className="py-2.5 px-4 font-mono text-[#cbe0ba] max-w-64 truncate">
                       {b.scid.slice(0, 8)}... / {b.subpath}
                     </td>
-                    <td className="py-2.5 px-4 font-mono text-slate-600 whitespace-nowrap">
+                    <td className="py-2.5 px-4 font-mono text-[#9eb58c] whitespace-nowrap">
                       {b.sha256.slice(0, 14)}...
                     </td>
-                    <td className="py-2.5 px-4 font-mono tabular-nums text-right text-slate-900 whitespace-nowrap">
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-right text-[#edf5e6] whitespace-nowrap">
                       {b.sizeBytes.toLocaleString()} B
                     </td>
                     <td className="py-2.5 px-4 text-right whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => void handleDownloadBackup(b)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100 rounded whitespace-nowrap"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#c9f77e] hover:text-[#060904] hover:bg-[#b6f746] rounded transition-colors whitespace-nowrap"
                       >
                         <Download className="w-3 h-3" />
                         Download

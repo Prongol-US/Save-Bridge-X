@@ -30,6 +30,11 @@ from urllib import parse as urlparse
 import uuid
 import webbrowser
 
+from .windows_xbox_bridge import (
+    detect_windows_xbox_environment,
+    parse_xbl_authorization_header,
+    request_windows_wam_token,
+)
 from .xbox_client import (
     ConnectedStorageClient,
     DeviceCodePrompt,
@@ -37,7 +42,9 @@ from .xbox_client import (
     XboxClientError,
     XboxPoPSigner,
     XboxSession,
+    auto_pull_saves,
     build_connected_storage_url,
+    build_store_zip,
     diagnose_status,
 )
 
@@ -460,6 +467,12 @@ def _make_handler(state: _AppState, static_dir: Path) -> type[BaseHTTPRequestHan
                     self._send_json(200, sess.public_summary())
                 return
 
+            if path == "/api/windows/xbox-status":
+                if not self._require_session():
+                    return
+                self._send_json(200, detect_windows_xbox_environment().to_dict())
+                return
+
             if path == "/api/titles":
                 sess = self._require_session()
                 if not sess:
@@ -622,6 +635,87 @@ def _make_handler(state: _AppState, static_dir: Path) -> type[BaseHTTPRequestHan
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            if path == "/api/auth/windows-wam":
+                try:
+                    access_token, user_name = request_windows_wam_token()
+                    sess.xbox.msa_access_token = access_token
+                    auth = XboxAuthClient(signer=sess.signer)
+                    rp = str(body.get("relyingParty") or "http://xboxlive.com")
+                    sandbox = str(body.get("sandboxId") or "RETAIL")
+                    prefix = "t=" if body.get("rpsPrefix") == "t=" else "d="
+                    auth.exchange_for_xsts(sess.xbox, relying_party=rp, sandbox_id=sandbox, rps_prefix=prefix)
+                    uhs = sess.xbox.uhs or ""
+                    uhs_preview = f"{uhs[:6]}...{uhs[-4:]}" if len(uhs) >= 10 else uhs
+                    self._send_json(
+                        200,
+                        {
+                            "account": user_name,
+                            "exchange": {
+                                "relyingParty": sess.xbox.relying_party,
+                                "xuid": sess.xbox.xuid or "unknown",
+                                "gamertag": sess.xbox.gamertag,
+                                "uhsPreview": uhs_preview,
+                                "expiresAt": sess.xbox.expires_at,
+                                "usedDeviceToken": bool(sess.xbox.device_token),
+                            },
+                            "summary": sess.public_summary(),
+                        },
+                    )
+                except XboxClientError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/auth/import-xbl":
+                try:
+                    raw_header = str(body.get("authHeader") or "")
+                    optional_xuid = str(body.get("xuid") or "").strip()
+                    uhs, xsts_tok = parse_xbl_authorization_header(raw_header)
+
+                    temp_sess = XboxSession(
+                        xsts_token=xsts_tok,
+                        uhs=uhs,
+                        xuid=optional_xuid if re.match(r"^\d{1,20}$", optional_xuid) else None,
+                    )
+                    profile_ok = False
+                    warning: str | None = None
+                    try:
+                        auth = XboxAuthClient(signer=sess.signer)
+                        found_xuid, found_gtg = auth.fetch_my_profile(temp_sess)
+                        if found_xuid:
+                            temp_sess.xuid = found_xuid
+                        if found_gtg:
+                            temp_sess.gamertag = found_gtg
+                        profile_ok = bool(found_xuid)
+                    except XboxClientError as exc:
+                        warning = f"Token imported, but profile lookup failed ({exc}). Enter your XUID manually if needed."
+
+                    sess.xbox.uhs = temp_sess.uhs
+                    sess.xbox.xsts_token = temp_sess.xsts_token
+                    sess.xbox.relying_party = "imported-xbl3"
+                    sess.xbox.expires_at = None
+                    if temp_sess.xuid:
+                        sess.xbox.xuid = temp_sess.xuid
+                    if temp_sess.gamertag:
+                        sess.xbox.gamertag = temp_sess.gamertag
+
+                    uhs_preview = f"{uhs[:6]}...{uhs[-4:]}" if len(uhs) >= 10 else uhs
+                    self._send_json(
+                        200,
+                        {
+                            "imported": {
+                                "xuid": sess.xbox.xuid,
+                                "gamertag": sess.xbox.gamertag,
+                                "uhsPreview": uhs_preview,
+                                "profileLookupOk": profile_ok,
+                                "warning": warning,
+                            },
+                            "summary": sess.public_summary(),
+                        },
+                    )
+                except XboxClientError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             if path == "/api/storage/sign-preview":
                 try:
                     method = str(body.get("method") or "GET").upper()
@@ -677,6 +771,187 @@ def _make_handler(state: _AppState, static_dir: Path) -> type[BaseHTTPRequestHan
                     )
                     self._send_json(200, {"result": res, "summary": sess.public_summary()})
                 except (XboxClientError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/storage/auto-pull":
+                try:
+                    xuid = str(body.get("xuid") or sess.xbox.xuid or "").strip()
+                    scid = str(body.get("scid") or "").strip()
+                    pfn = str(body.get("pfn") or "").strip()
+                    contract = str(body.get("contractVersion") or "107").strip() or "107"
+                    client = ConnectedStorageClient(
+                        sess.xbox,
+                        contract_version=contract,
+                        pfn=pfn or None,
+                        signer=sess.signer,
+                    )
+                    report = auto_pull_saves(
+                        client,
+                        scid,
+                        xuid=xuid,
+                        pfn=pfn,
+                        save_callback=state.vault.save,
+                    )
+                    self._send_json(200, {"report": report, "summary": sess.public_summary()})
+                except (XboxClientError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/storage/auto-pull-batch":
+                try:
+                    xuid = str(body.get("xuid") or sess.xbox.xuid or "").strip()
+                    contract = str(body.get("contractVersion") or "107").strip() or "107"
+                    raw_max = body.get("maxTitles", 10)
+                    max_titles = max(1, min(int(raw_max), 15)) if isinstance(raw_max, (int, float)) else 10
+
+                    targets: list[dict[str, str]] = []
+                    raw_targets = body.get("targets")
+                    if isinstance(raw_targets, list) and raw_targets:
+                        for item in raw_targets:
+                            if not isinstance(item, dict):
+                                continue
+                            t_scid = str(item.get("scid") or "").strip()
+                            if not t_scid:
+                                continue
+                            targets.append(
+                                {
+                                    "name": str(item.get("name") or "Untitled").strip()[:140],
+                                    "scid": t_scid,
+                                    "pfn": str(item.get("pfn") or "").strip(),
+                                }
+                            )
+                            if len(targets) >= max_titles:
+                                break
+                    else:
+                        auth = XboxAuthClient(signer=sess.signer)
+                        titles = auth.fetch_title_history(sess.xbox)
+                        for t in titles:
+                            if t.scid:
+                                targets.append({"name": t.name, "scid": t.scid, "pfn": t.pfn or ""})
+                                if len(targets) >= max_titles:
+                                    break
+
+                    if not targets:
+                        self._send_json(400, {"error": "No titles with valid SCIDs were found to pull."})
+                        return
+
+                    results: list[dict[str, Any]] = []
+                    total_files = 0
+                    total_bytes = 0
+                    for target in targets:
+                        try:
+                            client = ConnectedStorageClient(
+                                sess.xbox,
+                                contract_version=contract,
+                                pfn=target["pfn"] or None,
+                                signer=sess.signer,
+                            )
+                            report = auto_pull_saves(
+                                client,
+                                target["scid"],
+                                xuid=xuid,
+                                pfn=target["pfn"],
+                                save_callback=state.vault.save,
+                            )
+                            total_files += int(report["filesDownloaded"])
+                            total_bytes += int(report["totalBytes"])
+                            results.append({**target, "report": report})
+                        except XboxClientError as exc:
+                            results.append({**target, "error": str(exc)})
+
+                    self._send_json(
+                        200,
+                        {
+                            "results": results,
+                            "totalFiles": total_files,
+                            "totalBytes": total_bytes,
+                            "summary": sess.public_summary(),
+                        },
+                    )
+                except (XboxClientError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/backups/bundle":
+                try:
+                    raw_ids = body.get("backupIds")
+                    if not isinstance(raw_ids, list) or not raw_ids:
+                        self._send_json(400, {"error": "Provide at least one backupId to bundle."})
+                        return
+                    seen: set[str] = set()
+                    unique_ids: list[str] = []
+                    for rid in raw_ids:
+                        if isinstance(rid, str):
+                            clean_id = rid.strip()
+                            if clean_id and clean_id not in seen:
+                                seen.add(clean_id)
+                                unique_ids.append(clean_id)
+                                if len(unique_ids) >= 100:
+                                    break
+
+                    zip_entries: list[tuple[str, bytes]] = []
+                    manifest_items: list[dict[str, Any]] = []
+                    total_bytes = 0
+                    max_bundle_bytes = 96 * 1024 * 1024
+
+                    for bid in unique_ids:
+                        found = state.vault.resolve_file(bid)
+                        if not found:
+                            continue
+                        entry, file_path = found
+                        data = file_path.read_bytes()
+                        if total_bytes + len(data) > max_bundle_bytes:
+                            break
+                        total_bytes += len(data)
+
+                        clean_scid = re.sub(r"[^a-zA-Z0-9-]", "_", str(entry["scid"]))
+                        raw_sub = str(entry["subpath"])
+                        clean_sub = (
+                            "root_listing.bin"
+                            if raw_sub == "(root)"
+                            else re.sub(r"[^a-zA-Z0-9._\-/]", "_", raw_sub)
+                        )
+                        ext = ".meta" if entry["method"] in ("AUTO_LIST", "AUTO_MAP") else ""
+                        archive_path = f"{clean_scid}/{str(entry['id'])[:8]}_{clean_sub.replace('/', '_')}{ext}"
+                        zip_entries.append((archive_path, data))
+                        manifest_items.append(
+                            {
+                                "archivePath": archive_path,
+                                "backupId": entry["id"],
+                                "scid": entry["scid"],
+                                "subpath": entry["subpath"],
+                                "method": entry["method"],
+                                "sizeBytes": entry["sizeBytes"],
+                                "sha256": entry["sha256"],
+                                "createdAt": entry["createdAt"],
+                            }
+                        )
+
+                    if not zip_entries:
+                        self._send_json(404, {"error": "None of the requested backup snapshots were found on disk."})
+                        return
+
+                    raw_label = str(body.get("label") or "xbox-saves").strip()
+                    safe_label = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_label)[:64] or "xbox-saves"
+                    manifest = {
+                        "createdAt": datetime.now(timezone.utc).isoformat(),
+                        "label": safe_label,
+                        "fileCount": len(manifest_items),
+                        "totalBytes": total_bytes,
+                        "files": manifest_items,
+                    }
+                    zip_entries.insert(0, ("manifest.json", json.dumps(manifest, indent=2).encode("utf-8")))
+                    zip_bytes = build_store_zip(zip_entries)
+
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Disposition", f'attachment; filename="{safe_label}.zip"')
+                    self.send_header("Content-Length", str(len(zip_bytes)))
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(zip_bytes)
+                except (XboxClientError, OSError, ValueError) as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 

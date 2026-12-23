@@ -133,6 +133,113 @@ def _cmd_gui(args: argparse.Namespace) -> int:
     return run_desktop_app(port=args.port, open_browser=not args.no_browser)
 
 
+def _cmd_pull(args: argparse.Namespace) -> int:
+    """Authenticate via Microsoft Device Code and run a strictly read-only cloud save pull."""
+    import hashlib
+    import time
+    from .xbox_client import (
+        ConnectedStorageClient,
+        XboxAuthClient,
+        XboxClientError,
+        XboxPoPSigner,
+        XboxSession,
+        auto_pull_saves,
+        build_store_zip,
+    )
+
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        signer = XboxPoPSigner()
+    except XboxClientError:
+        signer = None
+
+    auth = XboxAuthClient(signer=signer)
+    session = XboxSession()
+    try:
+        prompt = auth.start_device_code()
+        print(prompt.message, flush=True)
+        interval = max(1, prompt.interval)
+        while True:
+            time.sleep(interval)
+            status = auth.poll_device_code_once(prompt, session)
+            if status == "authorized":
+                break
+            if status == "slow_down":
+                interval += 5
+        auth.exchange_for_xsts(session)
+
+        client = ConnectedStorageClient(
+            session,
+            contract_version=args.contract_version,
+            pfn=args.pfn or None,
+            signer=signer,
+        )
+        saved_entries: list[tuple[str, bytes]] = []
+        manifest_files: list[dict[str, object]] = []
+
+        def _save_cb(xuid: str, scid: str, method: str, subpath: str, payload: bytes, src_status: int | None) -> dict[str, object]:
+            idx = len(saved_entries) + 1
+            safe_sub = "root_listing.bin" if not subpath else "".join(c if c.isalnum() or c in "._-" else "_" for c in subpath)
+            ext = ".meta" if method in ("AUTO_LIST", "AUTO_MAP") else ""
+            arc_name = f"{scid}/{idx:03d}_{safe_sub}{ext}"
+            saved_entries.append((arc_name, payload))
+            sha = hashlib.sha256(payload).hexdigest()
+            entry = {
+                "id": f"cli-{idx:03d}",
+                "archivePath": arc_name,
+                "xuid": xuid,
+                "scid": scid,
+                "method": method,
+                "subpath": subpath or "(root)",
+                "sizeBytes": len(payload),
+                "sha256": sha,
+                "sourceStatus": src_status,
+            }
+            manifest_files.append(entry)
+            return entry
+
+        targets: list[tuple[str, str, str]] = []
+        if args.scid:
+            targets.append((args.scid, args.scid, args.pfn or ""))
+        else:
+            titles = auth.fetch_title_history(session)
+            for t in titles:
+                if t.scid:
+                    targets.append((t.name, t.scid, t.pfn or ""))
+                    if len(targets) >= args.max_titles:
+                        break
+
+        if not targets:
+            print("No titles with valid SCIDs found to pull.", file=sys.stderr)
+            return 1
+
+        reports: list[dict[str, object]] = []
+        for name, scid, pfn in targets:
+            client.pfn = pfn or None
+            rep = auto_pull_saves(client, scid, xuid=session.xuid, pfn=pfn, save_callback=_save_cb)
+            reports.append({"name": name, "scid": scid, "report": rep})
+            if not args.json:
+                print(f"[{name}] {rep['summaryMessage']}")
+
+        zip_path: Path | None = None
+        if saved_entries:
+            manifest = {"fileCount": len(manifest_files), "files": manifest_files}
+            saved_entries.insert(0, ("manifest.json", json.dumps(manifest, indent=2).encode("utf-8")))
+            zip_path = out_dir / f"xbox-saves-{int(time.time())}.zip"
+            zip_path.write_bytes(build_store_zip(saved_entries))
+            if not args.json:
+                print(f"Saved ZIP bundle: {zip_path}")
+
+        if args.json:
+            _print_json({"reports": reports, "zip_path": str(zip_path) if zip_path else None})
+        return 0
+    except XboxClientError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="save-bridge-x",
@@ -173,6 +280,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_gui.add_argument("--no-browser", action="store_true", help="Start the local server without opening a window.")
     p_gui.add_argument("--classic", action="store_true", help="Launch the legacy Tkinter interface instead.")
     p_gui.set_defaults(func=_cmd_gui)
+
+    p_pull = sub.add_parser(
+        "pull",
+        help="Sign in via Device Code and run a read-only auto-pull into a ZIP bundle.",
+    )
+    p_pull.add_argument("--scid", help="Specific SCID GUID to pull (omit to sweep recent Title Hub titles).")
+    p_pull.add_argument("--pfn", default="", help="Optional Package Family Name (x-xbl-pfn).")
+    p_pull.add_argument("--contract-version", default="107", help="x-xbl-contract-version header (default: 107).")
+    p_pull.add_argument("--max-titles", type=int, default=10, help="Max titles to sweep when --scid is omitted.")
+    p_pull.add_argument("--out", default="./backups", help="Directory where the pulled ZIP bundle is written.")
+    p_pull.add_argument("--json", action="store_true", help="Output JSON.")
+    p_pull.set_defaults(func=_cmd_pull)
 
     return parser
 

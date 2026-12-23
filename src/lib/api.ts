@@ -255,3 +255,168 @@ export async function downloadBackupBlob(backup: BackupEntry): Promise<void> {
   a.remove();
   URL.revokeObjectURL(objUrl);
 }
+
+export interface AutoPullItem {
+  stage: 'list_containers' | 'atom_map' | 'download_atom';
+  subpath: string;
+  containerName?: string;
+  status: number;
+  ok: boolean;
+  sizeBytes: number;
+  sha256: string | null;
+  backupId: string | null;
+  diagnosis: string;
+}
+
+export interface AutoPullReport {
+  xuid: string;
+  scid: string;
+  pfn: string;
+  contractVersion: string;
+  startedAt: string;
+  finishedAt: string;
+  containersDiscovered: number;
+  atomsDiscovered: number;
+  filesDownloaded: number;
+  totalBytes: number;
+  overallStatus: 'success' | 'partial' | 'empty' | 'forbidden' | 'not_found' | 'error';
+  summaryMessage: string;
+  items: AutoPullItem[];
+  backups: BackupEntry[];
+}
+
+export interface BatchPullResult {
+  name: string;
+  scid: string;
+  pfn: string;
+  report?: AutoPullReport;
+  error?: string;
+}
+
+export async function autoPullSaves(params: {
+  xuid: string;
+  scid: string;
+  pfn?: string;
+  contractVersion?: string;
+}): Promise<{ report: AutoPullReport; summary: SessionSummary }> {
+  return apiFetch('/api/storage/auto-pull', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function autoPullBatch(params: {
+  xuid: string;
+  contractVersion?: string;
+  targets?: Array<{ name: string; scid: string; pfn: string }>;
+  maxTitles?: number;
+}): Promise<{
+  results: BatchPullResult[];
+  totalFiles: number;
+  totalBytes: number;
+  summary: SessionSummary;
+}> {
+  return apiFetch('/api/storage/auto-pull-batch', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function downloadBackupBundleZip(backupIds: string[], label: string): Promise<void> {
+  if (!inMemorySessionToken) throw new Error('Session unavailable.');
+  const resp = await fetch('/api/backups/bundle', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${inMemorySessionToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ backupIds, label }),
+  });
+  if (!resp.ok) {
+    let errMsg = `Bundle download failed (${resp.status}).`;
+    try {
+      const json = (await resp.json()) as { error?: string };
+      if (json.error) errMsg = json.error;
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(errMsg);
+  }
+  const safeLabel = label.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'xbox-saves';
+  const blob = await resp.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = `${safeLabel}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objUrl);
+}
+
+export interface WindowsXboxStatus {
+  isWindows: boolean;
+  osSummary: string;
+  xboxAppInstalled: boolean;
+  xboxAppVersion: string | null;
+  gamingServicesInstalled: boolean;
+  gamingServicesVersion: string | null;
+  gamingServicesRunning: boolean;
+  wamAvailable: boolean;
+  localWgsCount: number;
+  localWgsPackages: Array<{
+    packageFamilyName: string;
+    wgsDir: string;
+    hasContainersIndex: boolean;
+    totalBytes: number;
+    userDirCount: number;
+  }>;
+  message: string;
+}
+
+export async function fetchWindowsXboxStatus(): Promise<WindowsXboxStatus> {
+  return apiFetch('/api/windows/xbox-status');
+}
+
+export async function linkWindowsXboxApp(params: {
+  relyingParty?: string;
+  sandboxId?: string;
+  rpsPrefix?: 'd=' | 't=';
+}): Promise<{
+  account: string | null;
+  exchange: {
+    relyingParty: string;
+    xuid: string;
+    gamertag: string | null;
+    uhsPreview: string;
+    expiresAt: string | null;
+    usedDeviceToken: boolean;
+  };
+  summary: SessionSummary;
+}> {
+  return apiFetch('/api/auth/windows-wam', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function importXblHeader(params: {
+  authHeader: string;
+  xuid?: string;
+}): Promise<{
+  imported: {
+    xuid: string | null;
+    gamertag: string | null;
+    uhsPreview: string;
+    profileLookupOk: boolean;
+    warning?: string;
+  };
+  summary: SessionSummary;
+}> {
+  return apiFetch('/api/auth/import-xbl', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+

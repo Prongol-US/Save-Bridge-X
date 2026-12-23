@@ -8,6 +8,7 @@ A lightweight, GitHub-ready Python CLI and desktop utility for scanning, inspect
 - **Safe backups (`backup.py`)**: Timestamped snapshots with `manifest.json`, streaming SHA-256 verification, symlink rejection, path-traversal guards, atomic `.tmp` + `os.replace()` writes, and automatic pre-restore backup before overwriting non-empty directories.
 - **WGS inspector (`wgs_parser.py`)**: Scans `%LOCALAPPDATA%\Packages\*\SystemAppData\wgs` (or any custom test root), ignores the staging `t/` folder, parses `containers.index` and `container.<N>` manifests, and flags trailing bytes when a game uses a different GDK schema variant.
 - **Xbox Live & Connected Storage client (`xbox_client.py`)**: Passwordless Microsoft OAuth 2.0 Device Code flow, optional ECDSA P-256 Proof-of-Possession signing (`[xbox]` extra), XASU → XSTS exchange, Title Hub discovery, strict HTTPS host allowlist, redacted headers/`__repr__`, `lock()` context manager that releases `/lock` in `finally`, and mandatory `confirm_write=True` before any `PUT`/`DELETE`/`POST`/`PATCH`.
+- **Automated cloud save pull (`xbox_client.py` + `web_ui.py`)**: Strictly read-only (`GET` only, no `/lock`) discovery and download pipeline across containers → atom maps → save blobs, with path-traversal filtering, per-file SHA-256 checksums, and ZIP bundle export containing `manifest.json`.
 - **Optional Tkinter GUI (`gui.py`)**: Non-blocking worker threads for scanning, snapshotting, auth, and REST calls, with graceful fallback in headless environments.
 
 ## Repository Layout
@@ -81,6 +82,10 @@ save-bridge-x restore ".\backups\my_game_20261223T120000Z_ab12cd" ".\restore_tar
 
 # Launch the optional desktop GUI
 save-bridge-x gui
+
+# Automated read-only cloud save pull (requires SAVE_BRIDGE_X_CLIENT_ID)
+save-bridge-x pull --scid 00000000-0000-0000-0000-000000000000 --out .\backups
+save-bridge-x pull --max-titles 5 --out .\backups
 ```
 
 You can also invoke the CLI via `python -m save_bridge_x <command>`.

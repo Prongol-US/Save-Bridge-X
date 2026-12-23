@@ -46,18 +46,18 @@ export function SourcePackView({ xuid, scid, pfn, contractVersion, relyingParty 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+        <h1 className="text-2xl font-semibold tracking-tight text-[#f4fced]">
           Windows C# & Python Source Pack
         </h1>
-        <p className="mt-1 text-sm text-slate-600 max-w-3xl">
+        <p className="mt-1 text-sm text-[#9eb58c] max-w-3xl">
           Standalone desktop source files pre-configured with your active target XUID, SCID, PFN,
-          and contract version. Run <span className="font-mono text-slate-800">XboxAuthWam.cs</span> on
+          and contract version. Run <span className="font-mono text-[#c9f77e]">XboxAuthWam.cs</span> on
           Windows 10/11 to broker the signed-in Microsoft account via WAM without a raw password.
         </p>
       </div>
 
-      <section className="border border-slate-200 bg-white rounded-lg overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-200 bg-slate-50/70">
+      <section className="xbox-glass rounded-xl overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-lime-400/12 bg-[#060a04]/55">
           <div className="flex items-center gap-1 overflow-x-auto">
             {files.map((f) => (
               <button
@@ -66,8 +66,8 @@ export function SourcePackView({ xuid, scid, pfn, contractVersion, relyingParty 
                 onClick={() => setActiveId(f.id)}
                 className={`px-3 py-1.5 text-xs font-mono font-medium rounded-md whitespace-nowrap shrink-0 transition-colors ${
                   activeFile.id === f.id
-                    ? 'bg-white text-slate-900 border border-slate-200 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-lime-400/18 text-[#dcffa0] border border-lime-300/35'
+                    : 'text-[#8eaa78] border border-transparent hover:text-[#e6f5d8]'
                 }`}
               >
                 {f.filename}
@@ -79,10 +79,10 @@ export function SourcePackView({ xuid, scid, pfn, contractVersion, relyingParty 
             <button
               type="button"
               onClick={handleCopy}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+              className="xbox-btn-glass inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap"
             >
               {copiedId === activeFile.id ? (
-                <Check className="w-3.5 h-3.5 text-emerald-700" />
+                <Check className="w-3.5 h-3.5 text-[#b6f746]" />
               ) : (
                 <Copy className="w-3.5 h-3.5" />
               )}
@@ -91,7 +91,7 @@ export function SourcePackView({ xuid, scid, pfn, contractVersion, relyingParty 
             <button
               type="button"
               onClick={() => handleDownload(activeFile.filename, activeFile.code)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded-md hover:bg-emerald-800 whitespace-nowrap"
+              className="xbox-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               Download File
@@ -99,31 +99,31 @@ export function SourcePackView({ xuid, scid, pfn, contractVersion, relyingParty 
           </div>
         </div>
 
-        <div className="px-5 py-3 border-b border-slate-100 text-xs text-slate-600">
+        <div className="px-5 py-3 border-b border-lime-400/10 text-xs text-[#9cb48a]">
           {activeFile.description}
         </div>
 
-        <pre className="p-5 text-xs font-mono bg-slate-950 text-slate-100 overflow-x-auto max-h-[560px] leading-relaxed">
+        <pre className="p-5 text-xs font-mono bg-[#030502] text-[#dcf3bd] overflow-x-auto max-h-[560px] leading-relaxed">
           {activeFile.code}
         </pre>
       </section>
 
-      <section className="border border-slate-200 bg-white rounded-lg p-5 space-y-3">
-        <h2 className="text-sm font-semibold text-slate-900">Safety Checklist Before Writing to Retail Cloud Saves</h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-slate-700 leading-relaxed">
+      <section className="xbox-glass rounded-xl p-5 space-y-3">
+        <h2 className="text-sm font-semibold text-[#f1fae7]">Safety Checklist Before Writing to Retail Cloud Saves</h2>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-[#b5cca2] leading-relaxed">
           <div className="space-y-1">
-            <h3 className="font-semibold text-slate-900">Stale Locks & Quick Resume</h3>
+            <h3 className="font-semibold text-[#f1fae7]">Stale Locks & Quick Resume</h3>
             <p>
               Force-quit the game on Xbox Series X|S (never leave it suspended in Quick Resume) before acquiring
-              a lock or launching after an upload. Always release <span className="font-mono">/lock</span> inside
-              a <span className="font-mono">finally</span> block.
+              a lock or launching after an upload. Always release <span className="font-mono text-[#c9f77e]">/lock</span> inside
+              a <span className="font-mono text-[#c9f77e]">finally</span> block.
             </p>
           </div>
           <div className="space-y-1">
-            <h3 className="font-semibold text-slate-900">Inner Save Checksums & Backups</h3>
+            <h3 className="font-semibold text-[#f1fae7]">Inner Save Checksums & Backups</h3>
             <p>
               Verify round-trip integrity on an unmodified copy first. Keep timestamped SHA-256 backups outside
-              <span className="font-mono"> wgs\</span> and test edits on a manual slot rather than your sole autosave.
+              <span className="font-mono text-[#c9f77e]"> wgs\</span> and test edits on a manual slot rather than your sole autosave.
             </p>
           </div>
         </div>

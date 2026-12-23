@@ -18,17 +18,20 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import base64
 import hashlib
+import io
 import json
 import os
 import re
 import time
-from typing import Iterator
+from typing import Any, Iterator
 from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
 import uuid
+import zipfile
 
 ALLOWED_HOSTS = frozenset(
     {
@@ -36,6 +39,7 @@ ALLOWED_HOSTS = frozenset(
         "device.auth.xboxlive.com",
         "user.auth.xboxlive.com",
         "xsts.auth.xboxlive.com",
+        "profile.xboxlive.com",
         "titlehub.xboxlive.com",
         "titlestorage.xboxlive.com",
     }
@@ -562,6 +566,34 @@ class XboxAuthClient:
             )
         return records
 
+    def fetch_my_profile(self, session: XboxSession) -> tuple[str | None, str | None]:
+        """Resolve the authenticated user's XUID and Gamertag from profile.xboxlive.com."""
+        path = "/users/me/profile/settings?settings=Gamertag"
+        auth = session.authorization_header()
+        headers = {
+            "Authorization": auth,
+            "x-xbl-contract-version": "2",
+            "Accept": "application/json",
+            **self._sign_if_available("GET", path, auth, b""),
+        }
+        resp = self._transport("GET", f"https://profile.xboxlive.com{path}", headers, None, self.timeout)
+        if not resp.ok:
+            raise XboxClientError(f"Profile lookup failed (HTTP {resp.status}).")
+        users = resp.json().get("profileUsers")
+        if not isinstance(users, list) or not users or not isinstance(users[0], dict):
+            return None, None
+        first = users[0]
+        raw_xid = str(first.get("id", ""))
+        xuid = raw_xid if _XUID_RE.match(raw_xid) else None
+        gamertag: str | None = None
+        settings = first.get("settings")
+        if isinstance(settings, list):
+            for entry in settings:
+                if isinstance(entry, dict) and entry.get("id") == "Gamertag" and isinstance(entry.get("value"), str):
+                    gamertag = entry["value"]
+                    break
+        return xuid, gamertag
+
 
 class ConnectedStorageClient:
     """Client for ``titlestorage.xboxlive.com/connectedstorage/...`` requests.
@@ -663,3 +695,303 @@ class ConnectedStorageClient:
                 if_match=etag,
                 confirm_write=True,
             )
+
+
+MAX_AUTO_PULL_CONTAINERS = 25
+MAX_AUTO_PULL_ATOMS_PER_CONTAINER = 50
+MAX_AUTO_PULL_TOTAL_BYTES = 64 * 1024 * 1024
+_SAFE_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9._\-~(),]+$")
+
+
+def _sanitize_discovered_path(raw: str) -> str | None:
+    cleaned = raw.strip().lstrip("/")
+    if not cleaned or len(cleaned) > 260:
+        return None
+    if ".." in cleaned or "\\" in cleaned or "\x00" in cleaned or "@" in cleaned:
+        return None
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", cleaned):
+        return None
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or not all(_SAFE_SEGMENT_RE.match(p) for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def extract_discovered_entries(payload: bytes, content_type: str, mode: str) -> list[str]:
+    """Defensively extract container or atom paths from JSON/XML Connected Storage listings."""
+    if not payload:
+        return []
+    text = payload.decode("utf-8", errors="replace").strip()
+    if not text:
+        return []
+    ct = content_type.lower()
+
+    if "json" in ct or text.startswith(("{", "[")):
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            return []
+        found: list[str] = []
+        seen: set[str] = set()
+        container_keys = ("blobs", "containers", "items", "values", "data")
+        name_fields = (
+            ("fileName", "containerName", "name", "displayName", "path")
+            if mode == "containers"
+            else ("atomId", "atomName", "fileName", "name", "id", "blobName", "path", "guid")
+        )
+
+        def push(val: object) -> None:
+            if isinstance(val, str):
+                safe = _sanitize_discovered_path(val)
+                if safe and safe.lower() != "lock" and safe not in seen:
+                    seen.add(safe)
+                    found.append(safe)
+
+        def walk(node: object, depth: int) -> None:
+            if depth > 5 or node is None:
+                return
+            if isinstance(node, list):
+                for el in node:
+                    if isinstance(el, str):
+                        push(el)
+                    else:
+                        walk(el, depth + 1)
+                return
+            if not isinstance(node, dict):
+                return
+            if mode == "atoms" and isinstance(node.get("atoms"), dict):
+                for k, v in node["atoms"].items():
+                    if isinstance(v, str):
+                        push(v)
+                    elif isinstance(v, dict):
+                        push(v.get("atomId") or v.get("id") or v.get("name") or k)
+                    else:
+                        push(k)
+            elif mode == "atoms" and isinstance(node.get("atoms"), list):
+                walk(node["atoms"], depth + 1)
+            for f in name_fields:
+                if f in node:
+                    push(node[f])
+            for k in container_keys:
+                if k in node:
+                    walk(node[k], depth + 1)
+
+        walk(obj, 0)
+        return found
+
+    if "xml" in ct or text.startswith("<"):
+        tags = (
+            ("fileName", "containerName", "name", "displayName")
+            if mode == "containers"
+            else ("atomId", "atomName", "fileName", "name", "id", "guid")
+        )
+        found_xml: list[str] = []
+        seen_xml: set[str] = set()
+        for tag in tags:
+            for match in re.finditer(rf"<{tag}>([^<]{{1,260}})</{tag}>", text, re.IGNORECASE):
+                safe = _sanitize_discovered_path(match.group(1))
+                if safe and safe.lower() != "lock" and safe not in seen_xml:
+                    seen_xml.add(safe)
+                    found_xml.append(safe)
+        return found_xml
+
+    return []
+
+
+def auto_pull_saves(
+    client: ConnectedStorageClient,
+    scid: str,
+    *,
+    xuid: str | None = None,
+    pfn: str = "",
+    save_callback: Callable[[str, str, str, str, bytes, int | None], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Automated strictly read-only Connected Storage pull (GET only, no /lock).
+
+    1. GET .../scids/{scid}              -> list containers
+    2. GET .../scids/{scid}/{container}  -> fetch atom map
+    3. GET .../scids/{scid}/{atom_id}    -> download save atoms
+    """
+    target_xuid = (xuid or client.session.xuid or "").strip()
+    clean_scid = scid.strip().lower()
+    # Validate root scope upfront
+    build_connected_storage_url(target_xuid, clean_scid, "")
+
+    started_at = datetime.now(timezone.utc).isoformat()
+    items: list[dict[str, Any]] = []
+    backups: list[dict[str, Any]] = []
+    total_bytes = 0
+
+    root_resp = client.request_storage("GET", clean_scid, "", xuid=target_xuid)
+    root_backup: dict[str, Any] | None = None
+    if root_resp.ok and root_resp.body:
+        total_bytes += len(root_resp.body)
+        if save_callback is not None:
+            root_backup = save_callback(target_xuid, clean_scid, "AUTO_LIST", "", root_resp.body, root_resp.status)
+            backups.append(root_backup)
+
+    items.append(
+        {
+            "stage": "list_containers",
+            "subpath": "(root)",
+            "status": root_resp.status,
+            "ok": root_resp.ok,
+            "sizeBytes": len(root_resp.body),
+            "sha256": root_resp.body_sha256 if root_resp.body else None,
+            "backupId": root_backup["id"] if root_backup else None,
+            "diagnosis": root_resp.diagnosis,
+        }
+    )
+
+    if not root_resp.ok:
+        overall = "forbidden" if root_resp.status == 403 else "not_found" if root_resp.status == 404 else "error"
+        return {
+            "xuid": target_xuid,
+            "scid": clean_scid,
+            "pfn": pfn,
+            "contractVersion": client.contract_version,
+            "startedAt": started_at,
+            "finishedAt": datetime.now(timezone.utc).isoformat(),
+            "containersDiscovered": 0,
+            "atomsDiscovered": 0,
+            "filesDownloaded": 0,
+            "totalBytes": total_bytes,
+            "overallStatus": overall,
+            "summaryMessage": root_resp.diagnosis,
+            "items": items,
+            "backups": backups,
+        }
+
+    containers = extract_discovered_entries(
+        root_resp.body, root_resp.response_headers.get("content-type", ""), "containers"
+    )[:MAX_AUTO_PULL_CONTAINERS]
+
+    if not containers:
+        return {
+            "xuid": target_xuid,
+            "scid": clean_scid,
+            "pfn": pfn,
+            "contractVersion": client.contract_version,
+            "startedAt": started_at,
+            "finishedAt": datetime.now(timezone.utc).isoformat(),
+            "containersDiscovered": 0,
+            "atomsDiscovered": 0,
+            "filesDownloaded": len(backups),
+            "totalBytes": total_bytes,
+            "overallStatus": "empty",
+            "summaryMessage": (
+                "Root listing responded HTTP 200, but no container names matched the JSON/XML schema. "
+                "Download the raw root snapshot in Backup & WGS to inspect its format."
+            ),
+            "items": items,
+            "backups": backups,
+        }
+
+    atoms_discovered = 0
+    downloaded_atoms = 0
+
+    for container in containers:
+        if total_bytes >= MAX_AUTO_PULL_TOTAL_BYTES:
+            break
+        map_resp = client.request_storage("GET", clean_scid, container, xuid=target_xuid)
+        map_backup: dict[str, Any] | None = None
+        if map_resp.ok and map_resp.body:
+            total_bytes += len(map_resp.body)
+            if save_callback is not None:
+                map_backup = save_callback(
+                    target_xuid, clean_scid, "AUTO_MAP", container, map_resp.body, map_resp.status
+                )
+                backups.append(map_backup)
+
+        items.append(
+            {
+                "stage": "atom_map",
+                "subpath": container,
+                "containerName": container,
+                "status": map_resp.status,
+                "ok": map_resp.ok,
+                "sizeBytes": len(map_resp.body),
+                "sha256": map_resp.body_sha256 if map_resp.body else None,
+                "backupId": map_backup["id"] if map_backup else None,
+                "diagnosis": map_resp.diagnosis,
+            }
+        )
+
+        if not map_resp.ok:
+            continue
+
+        atoms = extract_discovered_entries(
+            map_resp.body, map_resp.response_headers.get("content-type", ""), "atoms"
+        )[:MAX_AUTO_PULL_ATOMS_PER_CONTAINER]
+        atoms_discovered += len(atoms)
+
+        for atom_id in atoms:
+            if total_bytes >= MAX_AUTO_PULL_TOTAL_BYTES:
+                break
+            if atom_id == container:
+                continue
+            atom_resp = client.request_storage("GET", clean_scid, atom_id, xuid=target_xuid)
+            atom_backup: dict[str, Any] | None = None
+            if atom_resp.ok and atom_resp.body:
+                total_bytes += len(atom_resp.body)
+                downloaded_atoms += 1
+                if save_callback is not None:
+                    atom_backup = save_callback(
+                        target_xuid, clean_scid, "AUTO_ATOM", atom_id, atom_resp.body, atom_resp.status
+                    )
+                    backups.append(atom_backup)
+
+            items.append(
+                {
+                    "stage": "download_atom",
+                    "subpath": atom_id,
+                    "containerName": container,
+                    "status": atom_resp.status,
+                    "ok": atom_resp.ok,
+                    "sizeBytes": len(atom_resp.body),
+                    "sha256": atom_resp.body_sha256 if atom_resp.body else None,
+                    "backupId": atom_backup["id"] if atom_backup else None,
+                    "diagnosis": atom_resp.diagnosis,
+                }
+            )
+
+    any_failed = any(not i["ok"] for i in items)
+    overall_status = "error" if not backups and any_failed else "partial" if any_failed else "success"
+    summary_msg = (
+        f"Pulled {len(containers)} container(s) and downloaded {downloaded_atoms} save atom(s) ({total_bytes:,} bytes)."
+        if downloaded_atoms > 0
+        else f"Listed {len(containers)} container(s) and saved {len(backups)} metadata snapshot(s)."
+    )
+    return {
+        "xuid": target_xuid,
+        "scid": clean_scid,
+        "pfn": pfn,
+        "contractVersion": client.contract_version,
+        "startedAt": started_at,
+        "finishedAt": datetime.now(timezone.utc).isoformat(),
+        "containersDiscovered": len(containers),
+        "atomsDiscovered": atoms_discovered,
+        "filesDownloaded": len(backups),
+        "totalBytes": total_bytes,
+        "overallStatus": overall_status,
+        "summaryMessage": summary_msg,
+        "items": items,
+        "backups": backups,
+    }
+
+
+def _sanitize_zip_entry_name(raw_name: str) -> str:
+    cleaned = raw_name.replace("\\", "/").lstrip("/")
+    parts = [p for p in cleaned.split("/") if p and p not in (".", "..")]
+    safe = "/".join(parts)
+    return re.sub(r"[\x00-\x1f]", "_", safe) or "file.bin"
+
+
+def build_store_zip(entries: list[tuple[str, bytes]]) -> bytes:
+    """Build an uncompressed PKZIP archive using stdlib zipfile with sanitized entry paths."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        for name, data in entries:
+            zf.writestr(_sanitize_zip_entry_name(name), data)
+    return buf.getvalue()
+

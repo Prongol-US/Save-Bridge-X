@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import unittest
+import zipfile
 
 from save_bridge_x.xbox_client import (
     ConnectedStorageClient,
@@ -12,7 +14,10 @@ from save_bridge_x.xbox_client import (
     XboxAuthClient,
     XboxClientError,
     XboxSession,
+    auto_pull_saves,
     build_connected_storage_url,
+    build_store_zip,
+    extract_discovered_entries,
     redact_headers,
 )
 
@@ -159,6 +164,75 @@ class XboxClientTests(unittest.TestCase):
         self.assertTrue(recorded[0][1].endswith("/lock"))
         self.assertEqual(recorded[-1][0], "DELETE")
         self.assertTrue(recorded[-1][1].endswith("/lock"))
+
+    def test_auto_pull_three_step_and_traversal_filter(self) -> None:
+        calls: list[tuple[str, str]] = []
+        saved: list[tuple[str, str, bytes]] = []
+
+        def fake_save(xuid: str, scid: str, method: str, subpath: str, payload: bytes, status: int | None) -> dict[str, object]:
+            saved.append((method, subpath, payload))
+            return {"id": f"id-{len(saved)}", "subpath": subpath, "sizeBytes": len(payload)}
+
+        def fake_transport(method: str, url: str, _headers: dict[str, str], _body: bytes | None, _timeout: float) -> HttpResponseData:
+            calls.append((method, url))
+            if url.endswith("/scids/11111111-2222-3333-4444-555555555555"):
+                return _json_response(
+                    200,
+                    {
+                        "blobs": [
+                            {"fileName": "SaveSlot1"},
+                            {"fileName": "../escape"},
+                            {"fileName": "lock"},
+                        ]
+                    },
+                )
+            if url.endswith("/SaveSlot1"):
+                return _json_response(
+                    200,
+                    {"atoms": {"slot": "atom-abc-123", "bad": "../../secret"}},
+                )
+            if url.endswith("/atom-abc-123"):
+                return HttpResponseData(200, {"content-type": "application/octet-stream"}, b"SAVE_BYTES")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        session = XboxSession(xsts_token="tok", uhs="uhs", xuid="2533274790395904")
+        client = ConnectedStorageClient(session, transport=fake_transport)
+        report = auto_pull_saves(client, "11111111-2222-3333-4444-555555555555", save_callback=fake_save)
+
+        # Strictly GET-only, never touched /lock, never followed traversal paths
+        self.assertTrue(all(m == "GET" for m, _ in calls))
+        self.assertFalse(any("escape" in u or "secret" in u or u.endswith("/lock") for _, u in calls))
+        self.assertEqual(report["overallStatus"], "success")
+        self.assertEqual(report["containersDiscovered"], 1)
+        self.assertEqual(report["atomsDiscovered"], 1)
+        self.assertEqual(report["filesDownloaded"], 3)
+        self.assertEqual(saved[-1][1], "atom-abc-123")
+        self.assertEqual(saved[-1][2], b"SAVE_BYTES")
+
+        xml_entries = extract_discovered_entries(
+            b"<containers><name>ProfileData</name><name>../bad</name></containers>",
+            "application/xml",
+            "containers",
+        )
+        self.assertEqual(xml_entries, ["ProfileData"])
+
+    def test_auto_pull_forbidden_and_zip_bundle(self) -> None:
+        def fake_transport(_m: str, _u: str, _h: dict[str, str], _b: bytes | None, _t: float) -> HttpResponseData:
+            return HttpResponseData(403, {"content-type": "application/json"}, b'{"error":"denied"}')
+
+        session = XboxSession(xsts_token="tok", uhs="uhs", xuid="2533274790395904")
+        client = ConnectedStorageClient(session, transport=fake_transport)
+        report = auto_pull_saves(client, "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(report["overallStatus"], "forbidden")
+        self.assertEqual(report["filesDownloaded"], 0)
+        self.assertIn("403", report["summaryMessage"])
+
+        archive_bytes = build_store_zip([("manifest.json", b"{}"), ("../evil/save.bin", b"PAYLOAD")])
+        with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
+            names = zf.namelist()
+            self.assertIn("manifest.json", names)
+            self.assertIn("evil/save.bin", names)
+            self.assertEqual(zf.read("evil/save.bin"), b"PAYLOAD")
 
 
 if __name__ == "__main__":

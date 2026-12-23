@@ -72,6 +72,7 @@ const ALLOWED_HOSTS = new Set([
   'device.auth.xboxlive.com',
   'user.auth.xboxlive.com',
   'xsts.auth.xboxlive.com',
+  'profile.xboxlive.com',
   'titlehub.xboxlive.com',
   'titlestorage.xboxlive.com',
 ]);
@@ -484,3 +485,86 @@ export async function fetchTitleHistory(session: ServerSession): Promise<TitleRe
     };
   });
 }
+
+const XBL_HEADER_RE = /^(?:XBL3\.0\s+x=)?([A-Za-z0-9+/=_\-]{4,128});([A-Za-z0-9._+/=_\-]{16,8192})$/;
+
+/**
+ * Validate and load a user-supplied ``XBL3.0 x=<uhs>;<xsts_token>`` header into server memory,
+ * then attempt to resolve the real XUID and Gamertag from profile.xboxlive.com.
+ */
+export async function importXblAuthHeader(
+  session: ServerSession,
+  rawHeader: string,
+  optionalXuid?: string
+): Promise<{
+  xuid: string | null;
+  gamertag: string | null;
+  uhsPreview: string;
+  profileLookupOk: boolean;
+  warning?: string;
+}> {
+  const cleaned = rawHeader.trim();
+  if (/[\r\n\0]/.test(cleaned)) {
+    throw new Error('Authorization header contains invalid control characters.');
+  }
+  const match = XBL_HEADER_RE.exec(cleaned);
+  if (!match) {
+    throw new Error('Invalid format. Expected "XBL3.0 x=<uhs>;<xsts_token>" without quotes.');
+  }
+
+  const uhs = match[1];
+  const token = match[2];
+  const authHeader = `XBL3.0 x=${uhs};${token}`;
+
+  let resolvedXuid = optionalXuid && /^\d{1,20}$/.test(optionalXuid.trim()) ? optionalXuid.trim() : null;
+  let resolvedGamertag: string | null = null;
+  let profileLookupOk = false;
+  let warning: string | undefined;
+
+  try {
+    const path = '/users/me/profile/settings?settings=Gamertag';
+    const url = assertAllowedXboxUrl(`https://profile.xboxlive.com${path}`);
+    const sig = signXboxRequest(session.keyPair, 'GET', path, authHeader, Buffer.alloc(0));
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: authHeader,
+        'x-xbl-contract-version': '2',
+        Accept: 'application/json',
+        Signature: sig.headerValue,
+      },
+    });
+    if (resp.ok) {
+      const data = (await resp.json()) as {
+        profileUsers?: Array<{ id?: string; settings?: Array<{ id?: string; value?: string }> }>;
+      };
+      const user = data.profileUsers?.[0];
+      if (user?.id && /^\d{1,20}$/.test(user.id)) {
+        resolvedXuid = user.id;
+      }
+      const gtg = user?.settings?.find((s) => s.id === 'Gamertag')?.value;
+      if (gtg) resolvedGamertag = gtg;
+      profileLookupOk = Boolean(resolvedXuid);
+    } else {
+      warning = `Token imported, but profile.xboxlive.com returned HTTP ${resp.status}. Supply your XUID manually if needed.`;
+    }
+  } catch {
+    warning = 'Token imported, but automatic XUID lookup could not reach profile.xboxlive.com.';
+  }
+
+  session.uhs = uhs;
+  session.xstsToken = token;
+  session.xstsRelyingParty = 'imported-xbl3';
+  session.xstsExpiresAt = null;
+  if (resolvedXuid) session.xuid = resolvedXuid;
+  if (resolvedGamertag) session.gamertag = resolvedGamertag;
+
+  return {
+    xuid: session.xuid,
+    gamertag: session.gamertag,
+    uhsPreview: uhs.length >= 10 ? `${uhs.slice(0, 6)}...${uhs.slice(-4)}` : uhs,
+    profileLookupOk,
+    warning,
+  };
+}
+

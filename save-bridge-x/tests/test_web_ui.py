@@ -60,6 +60,24 @@ class WebUiServerTests(unittest.TestCase):
             self.assertNotIn("[build-system]", body)
             self.assertIn("Connected Storage Workbench", body)
 
+    def test_auto_pull_and_bundle_auth_guards(self) -> None:
+        for route in ("/api/storage/auto-pull", "/api/storage/auto-pull-batch", "/api/backups/bundle"):
+            req = urlrequest.Request(f"{self.base_url}{route}", method="POST", data=b"{}")
+            with self.assertRaises(urlerror.HTTPError) as ctx:
+                urlrequest.urlopen(req)
+            self.assertEqual(ctx.exception.code, 401)
+
+    def test_windows_bridge_and_import_auth_guards(self) -> None:
+        with self.assertRaises(urlerror.HTTPError) as ctx_get:
+            urlrequest.urlopen(f"{self.base_url}/api/windows/xbox-status")
+        self.assertEqual(ctx_get.exception.code, 401)
+
+        for route in ("/api/auth/windows-wam", "/api/auth/import-xbl"):
+            req = urlrequest.Request(f"{self.base_url}{route}", method="POST", data=b"{}")
+            with self.assertRaises(urlerror.HTTPError) as ctx:
+                urlrequest.urlopen(req)
+            self.assertEqual(ctx.exception.code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()
