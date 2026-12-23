@@ -35,9 +35,9 @@ save-bridge-x/
 ## Setup
 
 ### Quick Launch on Windows
-Double-click **`start.bat`** inside `save-bridge-x/`. On first run it creates `.venv`, installs the package locally (falling back straight to `src/` if offline since local features need zero third-party packages), and opens the desktop app window with no console window behind it.
+Double-click **`start.bat`** inside `save-bridge-x/`. On first run it creates `.venv`, installs the package with optional ECDSA signing (`[xbox]`), and launches the **exact same Connected Storage Workbench UI** inside a standalone Microsoft Edge (or Chrome) app window—no browser tabs, no URL bar, and no Node.js required.
 
-*(If you want ECDSA P-256 Proof-of-Possession signing for live Xbox Live requests, run `pip install -e ".[xbox]"` once inside `.venv`.)*
+*(Falls back cleanly offline using `PYTHONPATH=src` if `pip` cannot reach PyPI. Pass `save-bridge-x gui --classic` if you prefer the legacy Tkinter window.)*
 
 ### Manual Setup
 

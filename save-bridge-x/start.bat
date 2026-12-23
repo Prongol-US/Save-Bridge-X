@@ -15,19 +15,19 @@ if not defined PY_CMD (
     exit /b 1
 )
 
-rem Ensure local src\ is importable even if offline pip install was skipped
+rem Ensure local src\ is always importable even when running offline
 set "PYTHONPATH=%~dp0src"
 
-rem Fast path: reuse existing virtual environment and open without a console window
+rem Fast path: launch the bundled React workbench in a standalone Edge/Chrome app window
 if exist ".venv\Scripts\pythonw.exe" (
     start "" ".venv\Scripts\pythonw.exe" -m save_bridge_x gui
     exit /b 0
 )
 
-echo Setting up save-bridge-x for first run...
+echo Setting up save-bridge-x for first run (including ECDSA signing support)...
 %PY_CMD% -m venv .venv >nul 2>&1
 if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" -m pip install -e . --quiet >nul 2>&1
+    ".venv\Scripts\python.exe" -m pip install -e ".[xbox]" --quiet >nul 2>&1
 )
 
 if exist ".venv\Scripts\pythonw.exe" (
@@ -35,8 +35,7 @@ if exist ".venv\Scripts\pythonw.exe" (
     exit /b 0
 )
 
-rem Offline/fallback path: zero mandatory dependencies, run directly from src\
-set "PYTHONPATH=%~dp0src"
+rem Offline/fallback path: zero mandatory dependencies, launch directly from src\
 where pyw >nul 2>&1 && (
     start "" pyw -3 -m save_bridge_x gui
     exit /b 0

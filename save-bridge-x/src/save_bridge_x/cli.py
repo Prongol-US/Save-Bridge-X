@@ -123,10 +123,14 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_gui(_args: argparse.Namespace) -> int:
-    from .gui import launch_gui
+def _cmd_gui(args: argparse.Namespace) -> int:
+    if getattr(args, "classic", False):
+        from .gui import launch_gui
 
-    return launch_gui()
+        return launch_gui()
+    from .web_ui import run_desktop_app
+
+    return run_desktop_app(port=args.port, open_browser=not args.no_browser)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -161,7 +165,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_restore.add_argument("--json", action="store_true", help="Output JSON.")
     p_restore.set_defaults(func=_cmd_restore)
 
-    p_gui = sub.add_parser("gui", help="Launch the desktop GUI (requires tkinter and a display).")
+    p_gui = sub.add_parser(
+        "gui",
+        help="Launch the desktop workbench window (Edge/Chrome app mode matching the web UI).",
+    )
+    p_gui.add_argument("--port", type=int, default=0, help="Localhost port (default: auto-select free port).")
+    p_gui.add_argument("--no-browser", action="store_true", help="Start the local server without opening a window.")
+    p_gui.add_argument("--classic", action="store_true", help="Launch the legacy Tkinter interface instead.")
     p_gui.set_defaults(func=_cmd_gui)
 
     return parser
