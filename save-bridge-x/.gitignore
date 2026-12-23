@@ -1,0 +1,40 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging & build outputs
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local secrets & configuration
+.env
+.env.*
+!.env.example
+
+# Save backups, snapshots, and local caches
+backups/
+snapshots/
+*.bin
+*.sav
+*.tmp
+*.sha256
+containers.index
+manifest.json
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

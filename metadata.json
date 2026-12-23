@@ -1,0 +1,6 @@
+{
+  "name": "Connected Storage Workbench",
+  "description": "Direct Xbox Connected Storage REST client, Proof-of-Possession signer, Title Hub explorer, WGS container inspector, and Windows C#/Python code pack.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
